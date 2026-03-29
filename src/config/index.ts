@@ -7,6 +7,8 @@ import {
   DEFAULT_MAX_SINGLE_LIQUIDATION_USD,
   DEFAULT_MIN_COVERAGE_RATIO,
   DEFAULT_MAX_DAILY_LOSS_USD,
+  DEFAULT_WATCHLIST_HF_THRESHOLD,
+  DEFAULT_MAX_WS_SUBSCRIPTIONS,
 } from "./constants";
 
 dotenv.config();
@@ -73,5 +75,12 @@ export function loadConfig(): BotConfig {
       process.env.MAX_DAILY_LOSS_USD || String(DEFAULT_MAX_DAILY_LOSS_USD)
     ),
     liquidatorMarginfiAccount,
+
+    watchlistHfThreshold: parseFloat(
+      process.env.WATCHLIST_HF_THRESHOLD || String(DEFAULT_WATCHLIST_HF_THRESHOLD)
+    ),
+    maxWsSubscriptions: parseInt(
+      process.env.MAX_WS_SUBSCRIPTIONS || String(DEFAULT_MAX_WS_SUBSCRIPTIONS)
+    ),
   };
 }

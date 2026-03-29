@@ -3,9 +3,10 @@ import { Scanner } from "./scanner";
 import { Analyzer } from "./analyzer";
 import { Executor } from "./executor";
 import { RiskManager } from "./risk";
-import { BotConfig, BotStats, LiquidationOpportunity, TxStatus } from "./types";
+import { WebSocketMonitor } from "./scanner/websocket-monitor";
+import { BotConfig, BotStats, LiquidationOpportunity, Position, TxStatus } from "./types";
 import BigNumber from "bignumber.js";
-import { checkRpcHealth, getSOLBalance } from "./utils/rpc";
+import { checkRpcHealth, getSOLBalance, getConnection } from "./utils/rpc";
 import {
   notifyBotStarted,
   notifyLiquidationSuccess,
@@ -82,7 +83,6 @@ async function recordFailedGas(
   state: SafeStartState,
   gasLamports: number
 ): Promise<void> {
-  // ~$0.00015 per lamport at SOL ~$150 — conservative estimate
   const SOL_PRICE_ESTIMATE = 150;
   const gasUsd = new BigNumber(gasLamports).div(1e9).times(SOL_PRICE_ESTIMATE);
   state.dailyGasLossUsd = state.dailyGasLossUsd.plus(gasUsd);
@@ -166,6 +166,95 @@ async function main() {
     totalGasSpentUsd: new BigNumber(0),
   };
 
+  let wsAlerts = 0;
+
+  // ─── Shared opportunity handler ───
+
+  async function processOpportunity(opp: LiquidationOpportunity, source: string): Promise<void> {
+    if (!riskManager.shouldExecute(opp)) return;
+
+    const guard = passesSafeStartGuards(config, opp, safeState);
+    if (!guard.ok) {
+      log.info(`[SAFE] Skipped ${opp.position.id}: ${guard.reason}`);
+      return;
+    }
+
+    if (config.mode === "dry-run") {
+      log.info(
+        `[DRY-RUN] Would liquidate ${opp.position.id} — ` +
+        `debt: $${opp.debtToRepay.valueUsd.toFixed(2)}, ` +
+        `collateral: $${opp.collateralToReceive.valueUsd.toFixed(2)}, ` +
+        `est. profit: $${opp.netProfitUsd.toFixed(2)}, ` +
+        `coverage: ${opp.collateralCoverageRatio.toFixed(3)}` +
+        (opp.collateralCoverageRatio.lt(0.5) ? " ⚠ uncertain (coverage < 0.5)" : "") +
+        ` [${source}]`
+      );
+      stats.liquidationsAttempted++;
+      return;
+    }
+
+    riskManager.markAttempted(opp.position.id);
+    stats.liquidationsAttempted++;
+
+    const result = await executor!.execute(opp);
+
+    if (result.status === TxStatus.SIMULATED) {
+      stats.liquidationsSuccessful++;
+      log.info(
+        `[SIMULATE] Instruction structure validated for ${opp.position.id} ` +
+        `(${result.simulationUnitsConsumed ?? "?"} CU)` +
+        (result.error ? ` [expected: ${result.error}]` : "") +
+        ` [${source}]`
+      );
+    } else if (result.status === TxStatus.CONFIRMED && result.actualProfitUsd) {
+      stats.liquidationsSuccessful++;
+      stats.totalProfitUsd = stats.totalProfitUsd.plus(result.actualProfitUsd);
+      await notifyLiquidationSuccess(config, result);
+    } else {
+      stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(
+        new BigNumber(result.gasUsed).div(1e9).times(150)
+      );
+      await recordFailedGas(config, safeState, result.gasUsed || config.maxGasLamports);
+      await notifyLiquidationFailed(config, result);
+    }
+
+    riskManager.markCompleted();
+  }
+
+  async function handlePositions(positions: Position[], source: string): Promise<void> {
+    const opportunities = analyzer.analyze(positions);
+    stats.opportunitiesFound += opportunities.length;
+
+    for (const opp of opportunities) {
+      await processOpportunity(opp, source);
+    }
+  }
+
+  // ─── WebSocket monitor ───
+
+  const connection = getConnection(config);
+  const wsMonitor = new WebSocketMonitor(
+    connection,
+    scanner.accountParser,
+    (position: Position) => {
+      wsAlerts++;
+      log.info(
+        `[WS_ALERT] Real-time liquidation alert: ${position.id} (HF=${position.healthFactor.toFixed(4)})`
+      );
+      handlePositions([position], "WS_ALERT").catch((err) =>
+        log.error(`[WS_ALERT] Pipeline error: ${err}`)
+      );
+    },
+    config.watchlistHfThreshold,
+    config.maxWsSubscriptions,
+    scanner.watchlist
+  );
+
+  log.info(
+    `WebSocket monitor initialized (threshold: ${config.watchlistHfThreshold}, ` +
+    `max subscriptions: ${config.maxWsSubscriptions})`
+  );
+
   await notifyBotStarted(config);
 
   // Periodic stats logging
@@ -175,70 +264,22 @@ async function main() {
       `[STATS] Uptime: ${uptime}m | Scans: ${stats.totalScans} | ` +
       `Opportunities: ${stats.opportunitiesFound} | ` +
       `Liquidations: ${stats.liquidationsSuccessful}/${stats.liquidationsAttempted} | ` +
-      `Profit: $${stats.totalProfitUsd.toFixed(2)}` +
+      `Profit: $${stats.totalProfitUsd.toFixed(2)} | ` +
+      `WS subscriptions: ${wsMonitor.activeSubscriptions} | ` +
+      `Watchlist: ${scanner.watchlist.size()} | WS alerts: ${wsAlerts}` +
       (config.mode === "live" ? ` | DailyLoss: $${safeState.dailyGasLossUsd.toFixed(2)}` : "")
     );
     riskManager.cleanup();
   }, 60_000);
 
-  // Main loop
+  // Main scan loop (discovery) + WebSocket sync
   await scanner.startLoop(config.scanIntervalMs, async (positions) => {
     stats.totalScans++;
     stats.positionsMonitored = positions.length;
 
-    const opportunities = analyzer.analyze(positions);
-    stats.opportunitiesFound += opportunities.length;
+    await handlePositions(positions, "POLL");
 
-    for (const opp of opportunities) {
-      if (!riskManager.shouldExecute(opp)) continue;
-
-      // Safe-start guards (live mode only)
-      const guard = passesSafeStartGuards(config, opp, safeState);
-      if (!guard.ok) {
-        log.info(`[SAFE] Skipped ${opp.position.id}: ${guard.reason}`);
-        continue;
-      }
-
-      if (config.mode === "dry-run") {
-        log.info(
-          `[DRY-RUN] Would liquidate ${opp.position.id} — ` +
-          `debt: $${opp.debtToRepay.valueUsd.toFixed(2)}, ` +
-          `collateral: $${opp.collateralToReceive.valueUsd.toFixed(2)}, ` +
-          `est. profit: $${opp.netProfitUsd.toFixed(2)}, ` +
-          `coverage: ${opp.collateralCoverageRatio.toFixed(3)}` +
-          (opp.collateralCoverageRatio.lt(0.5) ? " ⚠ uncertain (coverage < 0.5)" : "")
-        );
-        stats.liquidationsAttempted++;
-        continue;
-      }
-
-      // simulate & live — both go through the executor
-      riskManager.markAttempted(opp.position.id);
-      stats.liquidationsAttempted++;
-
-      const result = await executor!.execute(opp);
-
-      if (result.status === TxStatus.SIMULATED) {
-        stats.liquidationsSuccessful++;
-        log.info(
-          `[SIMULATE] Instruction structure validated for ${opp.position.id} ` +
-          `(${result.simulationUnitsConsumed ?? "?"} CU)` +
-          (result.error ? ` [expected: ${result.error}]` : "")
-        );
-      } else if (result.status === TxStatus.CONFIRMED && result.actualProfitUsd) {
-        stats.liquidationsSuccessful++;
-        stats.totalProfitUsd = stats.totalProfitUsd.plus(result.actualProfitUsd);
-        await notifyLiquidationSuccess(config, result);
-      } else {
-        stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(
-          new BigNumber(result.gasUsed).div(1e9).times(150)
-        );
-        await recordFailedGas(config, safeState, result.gasUsed || config.maxGasLamports);
-        await notifyLiquidationFailed(config, result);
-      }
-
-      riskManager.markCompleted();
-    }
+    wsMonitor.syncWithWatchlist();
   });
 }
 

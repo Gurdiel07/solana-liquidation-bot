@@ -118,6 +118,10 @@ export interface BotConfig {
   jitoBlockEngineUrl?: string;
   jitoTipLamports: number;
 
+  // WebSocket monitor & watchlist
+  watchlistHfThreshold: number;
+  maxWsSubscriptions: number;
+
   // Safe-start guards (only enforced when mode=live)
   maxSingleLiquidationUsd: number;
   minCoverageRatio: number;

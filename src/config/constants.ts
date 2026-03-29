@@ -123,7 +123,9 @@ export const PRICE_CACHE_TTL_MS = 10_000;
 
 // ─── Bot Defaults ───
 
-export const DEFAULT_SCAN_INTERVAL_MS = 2000;
+export const DEFAULT_SCAN_INTERVAL_MS = 60_000;
+export const DEFAULT_WATCHLIST_HF_THRESHOLD = 1.2;
+export const DEFAULT_MAX_WS_SUBSCRIPTIONS = 200;
 export const DEFAULT_MIN_PROFIT_USD = 0.5;
 export const DEFAULT_MAX_GAS_LAMPORTS = 50_000;
 

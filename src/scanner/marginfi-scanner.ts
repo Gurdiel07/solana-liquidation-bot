@@ -316,6 +316,22 @@ export class MarginFiScanner implements IProtocolScanner {
     };
   }
 
+  async parseOneAccount(
+    address: PublicKey,
+    data: Buffer,
+    connection: Connection
+  ): Promise<Position | null> {
+    try {
+      await this.loadBanks(connection);
+      const rawSnake = CODER.accounts.decode("MarginfiAccount", data);
+      const rawCamel = snakeToCamel(rawSnake);
+      const mfiAccount = MarginfiAccount.fromAccountParsed(address, rawCamel);
+      return this.toPosition(mfiAccount);
+    } catch {
+      return null;
+    }
+  }
+
   private mintToSymbol(mint: PublicKey): string | null {
     const mintStr = mint.toBase58();
     for (const [sym, addr] of Object.entries(TOKEN_MINTS)) {
