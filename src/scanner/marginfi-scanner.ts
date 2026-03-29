@@ -162,10 +162,16 @@ export class MarginFiScanner implements IProtocolScanner {
       );
 
       if (pubkeys.length > MAX_ACCOUNTS) {
-        log.warn(
-          `Processing first ${MAX_ACCOUNTS} of ${pubkeys.length} accounts`
+        // Random-offset sampling: pick a random starting point so that each
+        // scan covers a different slice of the full account list. After
+        // ~(total / MAX_ACCOUNTS) scans we will have seen every account at
+        // least once without always hitting the same first 500.
+        const maxOffset = pubkeys.length - MAX_ACCOUNTS;
+        const offset = Math.floor(Math.random() * (maxOffset + 1));
+        log.info(
+          `Sampling ${MAX_ACCOUNTS} of ${pubkeys.length} accounts (random offset ${offset})`
         );
-        pubkeys = pubkeys.slice(0, MAX_ACCOUNTS);
+        pubkeys = pubkeys.slice(offset, offset + MAX_ACCOUNTS);
       }
 
       const positions: Position[] = [];
@@ -276,6 +282,25 @@ export class MarginFiScanner implements IProtocolScanner {
     const healthFactor = totalDebtUsd.gt(0)
       ? totalCollateralUsd.div(totalDebtUsd)
       : new BigNumber(999);
+
+    if (log.isDebugEnabled()) {
+      log.debug(
+        `[position] ${mfiAccount.address.toBase58().slice(0, 8)}... HF=${healthFactor.toFixed(4)}`
+      );
+      for (const a of collateral) {
+        log.debug(
+          `  [collateral] ${a.symbol} | mint=${a.mint.toBase58()} | qty=${a.amount.toFixed(6)} | price=$${a.priceUsd.toFixed(6)} | value=$${a.valueUsd.toFixed(2)}`
+        );
+      }
+      for (const d of debt) {
+        log.debug(
+          `  [debt]       ${d.symbol} | mint=${d.mint.toBase58()} | qty=${d.amount.toFixed(6)} | price=$${d.priceUsd.toFixed(6)} | value=$${d.valueUsd.toFixed(2)}`
+        );
+      }
+      log.debug(
+        `  totalCollateral=$${totalCollateralUsd.toFixed(2)}  totalDebt=$${totalDebtUsd.toFixed(2)}`
+      );
+    }
 
     return {
       id: `marginfi-${mfiAccount.address.toBase58()}`,

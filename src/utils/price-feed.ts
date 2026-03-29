@@ -63,6 +63,35 @@ const PYTH_FEED_IDS: Record<string, string> = {
     "9d4294bbcd1174d6f2003ec365831e64cc31d9f6f15a2b85399db8d5000960f6",
   [TOKEN_MINTS.TBTC.toBase58()]:
     "56a3121958b01f99fdc4e1fd01e81050602c7ace3a571918bb55c6a96657cca9",
+  // LSTs (added — appeared as MarginFi bank mints without feeds)
+  [TOKEN_MINTS.LST.toBase58()]:
+    "12fb674ee496045b1d9cf7d5e65379acb026133c2ad69f3ed996fb9fe68e3a37",
+  // jupSOL: no Pyth price feed available as of 2026-03 — priced as SOL via Jupiter
+  // [TOKEN_MINTS.jupSOL.toBase58()]: "NO_FEED",
+  // Memecoins / community tokens
+  [TOKEN_MINTS.WEN.toBase58()]:
+    "5169491cd7e2a44c98353b779d5eb612e4ac32e073f5cc534303d86307c2f1bc",
+  [TOKEN_MINTS.SAMO.toBase58()]:
+    "49601625e1a342c1f90c3fe6a03ae0251991a1d76e480d2741524c29037be28a",
+  // Protocol / governance tokens
+  // BLZE feed is deprecated but still returns prices; remove if it goes stale
+  [TOKEN_MINTS.BLZE.toBase58()]:
+    "93c3def9b169f49eed14c9d73ed0e942c666cf0e1290657ec82038ebb792c2a8",
+  [TOKEN_MINTS.W.toBase58()]:
+    "eff7446475e218517566ea99e72a4abec2e1bd8498b43b7d8331e29dcb059389",
+  [TOKEN_MINTS.RENDER.toBase58()]:
+    "3d4a2bd9535be6ce8059d75eadeba507b043257321aa544717c56fa19b49e35d",
+  // Zeus Network BTC
+  [TOKEN_MINTS.zBTC.toBase58()]:
+    "3d824c7f7c26ed1c85421ecec8c754e6b52d66a4e45de20a9c9ea91de8b396f9",
+  // Tokens without Pyth feeds — will return $0 until a feed is added
+  // SHDW (Shadow Drive):   SHDWyBxihqiCj6YekG2GUr7wqKLeLAMK1gHZck9pL6y — no Pyth feed
+  // DUST (Dust Protocol):  DUSTawucrTsGU8hcqRdHDCbuYhCPADMLM2VcCb8VnFnQ — no Pyth feed
+  // STEP (Step Finance):   StepAscQoEioFxxWGnh2sLBDFp9d8rvKz2Yp39iDpyT  — no Pyth feed
+  // UXD  (UXD Stablecoin): 7kbnvuGBxxj8AG9qp8Scn56muWGaRaFqxg1FsRp3PaFT — no Pyth feed
+  // STAR:  mint unknown — token seen in MarginFi banks, identity TBD
+  // LFG:   mint unknown — token seen in MarginFi banks, identity TBD
+  // 27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4 — unknown token, no Pyth feed
 };
 
 const FEED_TO_MINT = new Map<string, string>();
