@@ -53,6 +53,8 @@ export interface LiquidationOpportunity {
   estimatedGasCost: BigNumber;
   netProfitUsd: BigNumber;
   liquidationBonusPct: number;
+  /** totalCollateralUsd / totalDebtUsd — values < 0.5 indicate uncertain pricing */
+  collateralCoverageRatio: BigNumber;
   priority: number; // higher = more urgent
   timestamp: number;
 }

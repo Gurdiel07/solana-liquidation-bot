@@ -89,7 +89,9 @@ async function main() {
           `[DRY-RUN] Would liquidate ${opp.position.id} — ` +
           `debt: $${opp.debtToRepay.valueUsd.toFixed(2)}, ` +
           `collateral: $${opp.collateralToReceive.valueUsd.toFixed(2)}, ` +
-          `est. profit: $${opp.netProfitUsd.toFixed(2)}`
+          `est. profit: $${opp.netProfitUsd.toFixed(2)}, ` +
+          `coverage: ${opp.collateralCoverageRatio.toFixed(3)}` +
+          (opp.collateralCoverageRatio.lt(0.5) ? " ⚠ uncertain (coverage < 0.5)" : "")
         );
         stats.liquidationsAttempted++;
         continue;

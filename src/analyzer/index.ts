@@ -56,14 +56,30 @@ export class Analyzer {
       c.valueUsd.gt(max.valueUsd) ? c : max
     );
 
-    // Estimated collateral received = debt repaid * (1 + bonus)
-    const collateralReceived = debtToRepay.valueUsd.times(1 + bonusPct);
-    const grossProfit = collateralReceived.minus(debtToRepay.valueUsd);
+    // Cap repayable amount by available collateral — can't seize more than exists
+    const maxRepayable = BigNumber.min(
+      debtToRepay.valueUsd,
+      position.totalCollateralUsd.div(1 + bonusPct)
+    );
+    const grossProfit = maxRepayable.times(bonusPct);
 
     // Estimate gas cost (~5000 lamports * SOL price, rough estimate)
     const estimatedGasCost = new BigNumber(0.001); // ~$0.001 on Solana
 
     const netProfit = grossProfit.minus(estimatedGasCost);
+
+    // Warn when most collateral may lack price data (coverage < 50% of debt)
+    if (position.totalCollateralUsd.lt(debtToRepay.valueUsd.times(0.5))) {
+      log.warn(
+        `Position ${position.id}: totalCollateralUsd ($${position.totalCollateralUsd.toFixed(2)}) ` +
+        `< 50% of debtToRepay ($${debtToRepay.valueUsd.toFixed(2)}). ` +
+        `Much of the collateral may be in unpriced tokens — profit may be underestimated.`
+      );
+    }
+
+    const collateralCoverageRatio = position.totalDebtUsd.gt(0)
+      ? position.totalCollateralUsd.div(position.totalDebtUsd)
+      : new BigNumber(0);
 
     // Priority scoring: lower health factor + higher profit = higher priority
     const healthUrgency = new BigNumber(1).minus(position.healthFactor).times(100);
@@ -78,6 +94,7 @@ export class Analyzer {
       estimatedGasCost,
       netProfitUsd: netProfit,
       liquidationBonusPct: bonusPct * 100,
+      collateralCoverageRatio,
       priority,
       timestamp: Date.now(),
     };
