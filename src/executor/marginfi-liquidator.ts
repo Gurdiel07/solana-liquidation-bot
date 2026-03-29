@@ -285,15 +285,25 @@ export class MarginFiLiquidator {
     }
 
     // --- Compute the collateral amount to liquidate ---
-    // collateralToReceive.amount is in raw token units from the analyzer
+    // collateralToReceive.amount is in human-readable units (e.g. 0.001 SOL).
+    // On-chain instructions require raw token units (lamports), so scale by 10^decimals.
 
-    const assetAmountBn = collateralToReceive.amount.integerValue(
-      BigNumber.ROUND_DOWN
-    );
+    const decimals = collateralToReceive.decimals || 6;
+    const assetAmountBn = collateralToReceive.amount
+      .times(new BigNumber(10).pow(decimals))
+      .integerValue(BigNumber.ROUND_DOWN);
     if (assetAmountBn.lte(0)) {
-      throw new Error("Asset amount must be > 0");
+      throw new Error(
+        `Asset amount must be > 0 (raw=${assetAmountBn.toFixed(0)}, ` +
+          `human=${collateralToReceive.amount.toFixed(8)}, decimals=${decimals})`
+      );
     }
     const assetAmount = BigInt(assetAmountBn.toFixed(0));
+
+    log.info(
+      `Asset amount: ${collateralToReceive.amount.toFixed(6)} ${collateralToReceive.symbol} ` +
+        `→ ${assetAmountBn.toFixed(0)} raw (${decimals} decimals)`
+    );
 
     // --- Observation accounts (remaining accounts for risk engine) ---
 
