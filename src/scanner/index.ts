@@ -5,6 +5,7 @@ import { MarginFiScanner } from "./marginfi-scanner";
 import { HEALTH_FACTOR_ALERT_THRESHOLD } from "../config/constants";
 import { getConnection } from "../utils/rpc";
 import { createModuleLogger } from "../utils/logger";
+import { initPriceFeed, refreshAllPrices, shutdownPriceFeed } from "../utils/price-feed";
 
 const log = createModuleLogger("SCANNER");
 
@@ -18,6 +19,7 @@ export class Scanner {
     this.connection = getConnection(config);
     this.scanners.push(new MarginFiScanner());
     // TODO: Add SolendScanner and KaminoScanner
+    initPriceFeed();
     log.info(
       `Scanner initialized with ${this.scanners.length} protocol(s): ${this.scanners.map((s) => s.protocol).join(", ")}`
     );
@@ -26,6 +28,8 @@ export class Scanner {
   async scanOnce(): Promise<Position[]> {
     this.scanCount++;
     log.info(`--- Scan #${this.scanCount} ---`);
+
+    await refreshAllPrices();
 
     const allPositions: Position[] = [];
 
@@ -76,6 +80,7 @@ export class Scanner {
 
   stop(): void {
     this.isRunning = false;
+    shutdownPriceFeed();
     log.info("Scanner stopped");
   }
 }

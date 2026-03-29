@@ -51,6 +51,12 @@ export const TOKEN_DECIMALS: Record<string, number> = {
   JITOSOL: 9,
 };
 
+// ─── Price Feed ───
+
+export const PYTH_HERMES_URL = "https://hermes.pyth.network";
+export const PRICE_STALENESS_SECS = 60;
+export const PRICE_CACHE_TTL_MS = 10_000;
+
 // ─── Bot Defaults ───
 
 export const DEFAULT_SCAN_INTERVAL_MS = 2000;

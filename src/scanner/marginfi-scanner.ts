@@ -1,9 +1,10 @@
 import { Connection, PublicKey, GetProgramAccountsFilter } from "@solana/web3.js";
 import BigNumber from "bignumber.js";
 import { Position, Protocol, AssetAmount } from "../types";
-import { PROTOCOL_CONFIGS } from "../config/constants";
+import { PROTOCOL_CONFIGS, TOKEN_MINTS, TOKEN_DECIMALS } from "../config/constants";
 import { IProtocolScanner } from "./protocol-scanner";
 import { createModuleLogger } from "../utils/logger";
+import { getTokenPriceUsd } from "../utils/price-feed";
 
 const log = createModuleLogger("MARGINFI");
 
@@ -23,9 +24,16 @@ const MARGINFI_ACCOUNT_DISCRIMINATOR = Buffer.from([
   67, 178, 130, 109, 126, 114, 28, 42,
 ]);
 
+interface BankInfo {
+  mint: PublicKey;
+  symbol: string;
+  decimals: number;
+}
+
 export class MarginFiScanner implements IProtocolScanner {
   readonly protocol = Protocol.MARGINFI;
   private programId: PublicKey;
+  private bankMintCache = new Map<string, BankInfo>();
 
   constructor() {
     this.programId = PROTOCOL_CONFIGS[Protocol.MARGINFI].programId;
@@ -58,7 +66,7 @@ export class MarginFiScanner implements IProtocolScanner {
       for (const { pubkey, account } of accounts) {
         try {
           const position = this.parseMarginFiAccount(pubkey, account.data);
-          if (position && position.totalDebtUsd.gt(0)) {
+          if (position) {
             positions.push(position);
           }
         } catch {
@@ -66,8 +74,23 @@ export class MarginFiScanner implements IProtocolScanner {
         }
       }
 
-      log.info(`Parsed ${positions.length} active positions with debt`);
-      return positions;
+      // Resolve bank pubkeys → real token mints
+      const bankKeys = new Set<string>();
+      for (const pos of positions) {
+        for (const a of [...pos.collateral, ...pos.debt]) {
+          bankKeys.add(a.mint.toBase58());
+        }
+      }
+      await this.resolveBankMints(connection, [...bankKeys]);
+
+      // Enrich every position with live Pyth prices
+      for (const pos of positions) {
+        await this.enrichPositionWithPrices(pos);
+      }
+
+      const enriched = positions.filter((p) => p.totalDebtUsd.gt(0));
+      log.info(`Parsed ${enriched.length} active positions with debt`);
+      return enriched;
     } catch (err) {
       log.error(`Failed to fetch MarginFi accounts: ${err}`);
       return [];
@@ -170,12 +193,96 @@ export class MarginFiScanner implements IProtocolScanner {
       accountAddress: pubkey,
       collateral,
       debt,
-      healthFactor: new BigNumber(0), // computed later by analyzer
+      healthFactor: new BigNumber(0),
       totalCollateralUsd: new BigNumber(0),
-      totalDebtUsd: new BigNumber(
-        debt.reduce((sum, d) => sum.plus(d.amount), new BigNumber(0))
-      ),
+      totalDebtUsd: new BigNumber(0),
       lastUpdated: Date.now(),
     };
+  }
+
+  /**
+   * Fetch MarginFi bank accounts to extract the real token mint.
+   * Bank layout: [0..8] discriminator, [8..40] group, [40..72] mint.
+   */
+  private async resolveBankMints(
+    connection: Connection,
+    bankKeys: string[]
+  ): Promise<void> {
+    const uncached = bankKeys.filter((k) => !this.bankMintCache.has(k));
+    if (uncached.length === 0) return;
+
+    const BATCH_SIZE = 100;
+    for (let i = 0; i < uncached.length; i += BATCH_SIZE) {
+      const batch = uncached.slice(i, i + BATCH_SIZE);
+      const pubkeys = batch.map((k) => new PublicKey(k));
+
+      let accounts;
+      try {
+        accounts = await connection.getMultipleAccountsInfo(pubkeys);
+      } catch (err) {
+        log.error(`Failed to fetch bank accounts: ${err}`);
+        continue;
+      }
+
+      for (let j = 0; j < batch.length; j++) {
+        const acc = accounts[j];
+        if (!acc || acc.data.length < 72) continue;
+
+        const mint = new PublicKey(acc.data.subarray(40, 72));
+        const mintStr = mint.toBase58();
+
+        let symbol = "UNKNOWN";
+        let decimals = 6;
+        for (const [sym, tokenMint] of Object.entries(TOKEN_MINTS)) {
+          if (tokenMint.toBase58() === mintStr) {
+            symbol = sym;
+            decimals = TOKEN_DECIMALS[sym] ?? 6;
+            break;
+          }
+        }
+
+        this.bankMintCache.set(batch[j], { mint, symbol, decimals });
+      }
+    }
+
+    log.debug(
+      `Bank mint cache: ${this.bankMintCache.size} banks resolved`
+    );
+  }
+
+  /**
+   * Replace bank-key placeholders with real mints and set USD values
+   * from live Pyth prices. Shares are treated as token amounts for MVP
+   * (proper share→asset conversion requires bank exchange rates).
+   */
+  private async enrichPositionWithPrices(position: Position): Promise<void> {
+    for (const asset of [...position.collateral, ...position.debt]) {
+      const bankInfo = this.bankMintCache.get(asset.mint.toBase58());
+      if (bankInfo) {
+        asset.mint = bankInfo.mint;
+        asset.symbol = bankInfo.symbol;
+        asset.decimals = bankInfo.decimals;
+      }
+
+      asset.priceUsd = await getTokenPriceUsd(asset.mint);
+      asset.valueUsd = asset.amount
+        .times(asset.priceUsd)
+        .div(new BigNumber(10).pow(asset.decimals));
+    }
+
+    position.totalCollateralUsd = position.collateral.reduce(
+      (sum, c) => sum.plus(c.valueUsd),
+      new BigNumber(0)
+    );
+    position.totalDebtUsd = position.debt.reduce(
+      (sum, d) => sum.plus(d.valueUsd),
+      new BigNumber(0)
+    );
+
+    if (position.totalDebtUsd.gt(0)) {
+      position.healthFactor = position.totalCollateralUsd.div(
+        position.totalDebtUsd
+      );
+    }
   }
 }
