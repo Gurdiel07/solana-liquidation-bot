@@ -42,6 +42,12 @@ export const TOKEN_MINTS = {
   // LST (Sanctum Liquid Staking Token — address confirmed from on-chain MarginFi banks)
   LST: new PublicKey("LSTxxxnJzKDFSLr4dUkPcmCf5VyryEqzPLz5j4bpxFp"),
   jupSOL: new PublicKey("jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v"),
+  // Coinbase Wrapped Bitcoin (cbBTC)
+  cbBTC: new PublicKey("cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij"),
+  // Sanctum CLOUD governance token
+  CLOUD: new PublicKey("CLoUDKc4Ane7HeQcPpE3YHnznRxhMimJ4MyaUqyHFzAu"),
+  // Solayer USD (sUSD) — yield-bearing stablecoin
+  sUSD: new PublicKey("susdabGDNbhrnCa6ncrYo81u4s9GM8ecK2UwMyZiq4X"),
   // Memecoins / governance
   BONK: new PublicKey("DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"),
   WIF: new PublicKey("EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm"),
@@ -84,6 +90,10 @@ export const TOKEN_DECIMALS: Record<string, number> = {
   JITOSOL: 9,
   INF: 9,
   LST: 9,
+  jupSOL: 9,
+  cbBTC: 8,
+  CLOUD: 9,
+  sUSD: 9,
   // Memecoins / governance
   BONK: 5,
   WIF: 6,

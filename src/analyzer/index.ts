@@ -40,6 +40,8 @@ export class Analyzer {
   private evaluatePosition(position: Position): LiquidationOpportunity | null {
     if (position.healthFactor.gte(1)) return null;
     if (position.debt.length === 0 || position.collateral.length === 0) return null;
+    // Filter positions where collateral has no price data — can't liquidate profitably
+    if (position.totalCollateralUsd.lt(0.01)) return null;
 
     const protocolConfig = PROTOCOL_CONFIGS[position.protocol];
     const bonusPct = protocolConfig.liquidationBonusBps / 10000;

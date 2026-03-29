@@ -66,8 +66,8 @@ const PYTH_FEED_IDS: Record<string, string> = {
   // LSTs (added — appeared as MarginFi bank mints without feeds)
   [TOKEN_MINTS.LST.toBase58()]:
     "12fb674ee496045b1d9cf7d5e65379acb026133c2ad69f3ed996fb9fe68e3a37",
-  // jupSOL: no Pyth price feed available as of 2026-03 — priced as SOL via Jupiter
-  // [TOKEN_MINTS.jupSOL.toBase58()]: "NO_FEED",
+  // jupSOL: Pyth only provides JUPSOL/SOL redemption rate (not USD) — no direct USD feed.
+  // Positions with jupSOL collateral will show $0 and be filtered as false positives.
   // Memecoins / community tokens
   [TOKEN_MINTS.WEN.toBase58()]:
     "5169491cd7e2a44c98353b779d5eb612e4ac32e073f5cc534303d86307c2f1bc",
@@ -84,6 +84,15 @@ const PYTH_FEED_IDS: Record<string, string> = {
   // Zeus Network BTC
   [TOKEN_MINTS.zBTC.toBase58()]:
     "3d824c7f7c26ed1c85421ecec8c754e6b52d66a4e45de20a9c9ea91de8b396f9",
+  // Coinbase Wrapped Bitcoin (CBBTC/USD)
+  [TOKEN_MINTS.cbBTC.toBase58()]:
+    "2817d7bfe5c64b8ea956e9a26f573ef64e72e4d7891f2d6af9bcc93f7aff9a97",
+  // Sanctum CLOUD governance token (CLOUD/USD)
+  [TOKEN_MINTS.CLOUD.toBase58()]:
+    "7358313661dcd4f842a1423aa4f7a05f009001c9113201c719621d3f1aa80a73",
+  // Solayer USD stablecoin — SUSD/USD redemption rate (≈ $1.00+)
+  [TOKEN_MINTS.sUSD.toBase58()]:
+    "5eb440963482af6f5b17f072db2ce2427b5cc5d0014bd97821d10b98015c2f8e",
   // Tokens without Pyth feeds — will return $0 until a feed is added
   // SHDW (Shadow Drive):   SHDWyBxihqiCj6YekG2GUr7wqKLeLAMK1gHZck9pL6y — no Pyth feed
   // DUST (Dust Protocol):  DUSTawucrTsGU8hcqRdHDCbuYhCPADMLM2VcCb8VnFnQ — no Pyth feed
