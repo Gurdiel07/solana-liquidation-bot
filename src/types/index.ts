@@ -59,6 +59,10 @@ export interface LiquidationOpportunity {
   timestamp: number;
 }
 
+// ─── Bot Mode ───
+
+export type BotMode = "dry-run" | "simulate" | "live";
+
 // ─── Transaction Results ───
 
 export enum TxStatus {
@@ -66,6 +70,7 @@ export enum TxStatus {
   SUBMITTED = "submitted",
   CONFIRMED = "confirmed",
   FAILED = "failed",
+  SIMULATED = "simulated",
 }
 
 export interface LiquidationResult {
@@ -76,6 +81,8 @@ export interface LiquidationResult {
   gasUsed: number;
   error: string | null;
   executedAt: number;
+  simulationLogs?: string[];
+  simulationUnitsConsumed?: number;
 }
 
 // ─── Bot State ───
@@ -101,13 +108,13 @@ export interface BotConfig {
   maxGasLamports: number;
   scanIntervalMs: number;
   useDevnet: boolean;
-  dryRun: boolean;
+  mode: BotMode;
   telegramBotToken?: string;
   telegramChatId?: string;
   jitoBlockEngineUrl?: string;
   jitoTipLamports?: number;
 
-  // Safe-start guards (only enforced when dryRun=false)
+  // Safe-start guards (only enforced when mode=live)
   maxSingleLiquidationUsd: number;
   minCoverageRatio: number;
   maxDailyLossUsd: number;

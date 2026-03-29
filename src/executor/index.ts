@@ -43,22 +43,13 @@ export class Executor {
     log.info("Executor initialized");
   }
 
-  /**
-   * Execute a liquidation opportunity.
-   *
-   * Flow:
-   * 1. Build liquidation instruction(s) based on protocol
-   * 2. Add compute budget instructions for priority
-   * 3. Sign and send transaction
-   * 4. Confirm and return result
-   *
-   * For MVP, this is a placeholder that logs what WOULD happen.
-   * Real implementation requires protocol-specific instruction builders.
-   */
   async execute(opportunity: LiquidationOpportunity): Promise<LiquidationResult> {
     const { position } = opportunity;
+    const modeLabel = this.config.mode.toUpperCase();
+
     log.info(
-      `Executing liquidation: ${position.protocol} | ${position.id} | est. profit: $${opportunity.netProfitUsd.toFixed(2)}`
+      `[${modeLabel}] Executing liquidation: ${position.protocol} | ` +
+        `${position.id} | est. profit: $${opportunity.netProfitUsd.toFixed(2)}`
     );
 
     try {
@@ -68,47 +59,103 @@ export class Executor {
         return this.failResult(opportunity, "No instructions built (protocol not yet implemented)");
       }
 
-      const tx = new Transaction();
-
-      // Set compute budget for priority
-      tx.add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
-        ComputeBudgetProgram.setComputeUnitPrice({
-          microLamports: this.config.maxGasLamports,
-        })
-      );
-
-      for (const ix of instructions) {
-        tx.add(ix);
-      }
+      const tx = this.buildTransaction(instructions);
 
       const { blockhash } = await this.connection.getLatestBlockhash("confirmed");
       tx.recentBlockhash = blockhash;
       tx.feePayer = this.wallet.publicKey;
 
-      log.info("Sending transaction...");
-      const signature = await sendAndConfirmTransaction(
-        this.connection,
-        tx,
-        [this.wallet],
-        { commitment: "confirmed", maxRetries: 2 }
-      );
+      if (this.config.mode === "simulate") {
+        return this.simulateTransaction(tx, opportunity);
+      }
 
-      log.info(`Transaction confirmed: ${signature}`);
-
-      return {
-        opportunity,
-        txSignature: signature,
-        status: TxStatus.CONFIRMED,
-        actualProfitUsd: opportunity.netProfitUsd, // TODO: calculate actual from tx results
-        gasUsed: this.config.maxGasLamports,
-        error: null,
-        executedAt: Date.now(),
-      };
+      return this.sendTransaction(tx, opportunity);
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       return this.failResult(opportunity, errorMsg);
     }
+  }
+
+  private buildTransaction(instructions: TransactionInstruction[]): Transaction {
+    const tx = new Transaction();
+
+    tx.add(
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
+      ComputeBudgetProgram.setComputeUnitPrice({
+        microLamports: this.config.maxGasLamports,
+      })
+    );
+
+    for (const ix of instructions) {
+      tx.add(ix);
+    }
+
+    return tx;
+  }
+
+  private async simulateTransaction(
+    tx: Transaction,
+    opportunity: LiquidationOpportunity
+  ): Promise<LiquidationResult> {
+    log.info("[SIMULATE] Simulating transaction against mainnet (sigVerify: false)...");
+
+    const { value } = await this.connection.simulateTransaction(tx);
+
+    const success = !value.err;
+    const statusLabel = success ? "SUCCESS" : "FAILED";
+    log.info(`[SIMULATE] Result: ${statusLabel}`);
+
+    if (value.err) {
+      log.warn(`[SIMULATE] Program error: ${JSON.stringify(value.err)}`);
+    }
+
+    if (value.logs && value.logs.length > 0) {
+      log.info(`[SIMULATE] Program logs (${value.logs.length} lines):`);
+      for (const line of value.logs) {
+        log.info(`  ${line}`);
+      }
+    }
+
+    if (value.unitsConsumed !== undefined) {
+      log.info(`[SIMULATE] Compute units consumed: ${value.unitsConsumed}`);
+    }
+
+    return {
+      opportunity,
+      txSignature: null,
+      status: success ? TxStatus.SIMULATED : TxStatus.FAILED,
+      actualProfitUsd: success ? opportunity.netProfitUsd : null,
+      gasUsed: value.unitsConsumed ?? 0,
+      error: value.err ? JSON.stringify(value.err) : null,
+      executedAt: Date.now(),
+      simulationLogs: value.logs ?? undefined,
+      simulationUnitsConsumed: value.unitsConsumed,
+    };
+  }
+
+  private async sendTransaction(
+    tx: Transaction,
+    opportunity: LiquidationOpportunity
+  ): Promise<LiquidationResult> {
+    log.info("[LIVE] Sending transaction...");
+    const signature = await sendAndConfirmTransaction(
+      this.connection,
+      tx,
+      [this.wallet],
+      { commitment: "confirmed", maxRetries: 2 }
+    );
+
+    log.info(`[LIVE] Transaction confirmed: ${signature}`);
+
+    return {
+      opportunity,
+      txSignature: signature,
+      status: TxStatus.CONFIRMED,
+      actualProfitUsd: opportunity.netProfitUsd,
+      gasUsed: this.config.maxGasLamports,
+      error: null,
+      executedAt: Date.now(),
+    };
   }
 
   /**

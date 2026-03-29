@@ -9,6 +9,8 @@ import {
   TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
+import { BorshCoder } from "@coral-xyz/anchor";
+import { MARGINFI_IDL, getConfig } from "@mrgnlabs/marginfi-client-v2";
 import BigNumber from "bignumber.js";
 import { createHash } from "crypto";
 import { LiquidationOpportunity, BotConfig, Protocol } from "../types";
@@ -23,11 +25,12 @@ const log = createModuleLogger("MARGINFI_LIQ");
 const MARGINFI_PROGRAM_ID = PROTOCOL_CONFIGS[Protocol.MARGINFI].programId;
 const USDC_MINT = TOKEN_MINTS.USDC;
 
-const DEFAULT_MARGINFI_GROUP = new PublicKey(
-  "4qp6Fx6tnZkY5Wropq9wUYgtFxXKwE6viZxFkut7rcAh"
-);
+const MARGINFI_PRODUCTION_CONFIG = getConfig("production");
+const DEFAULT_MARGINFI_GROUP = MARGINFI_PRODUCTION_CONFIG.groupPk;
 
 // ─── Jupiter v6 API ───
+
+const BANK_CODER = new BorshCoder(MARGINFI_IDL);
 
 const JUPITER_QUOTE_URL = "https://quote-api.jup.ag/v6/quote";
 const JUPITER_SWAP_IX_URL = "https://quote-api.jup.ag/v6/swap-instructions";
@@ -153,34 +156,93 @@ export class MarginFiLiquidator {
 
   /**
    * Fetch all Bank accounts belonging to our marginfi group and cache them.
+   * In simulate mode, auto-discovers a liquidator account if none is configured.
    * Call once at startup before executing liquidations.
    */
   async initialize(): Promise<void> {
     log.info("Warming bank cache for group " + this.marginfiGroup.toBase58().slice(0, 8) + "...");
 
-    const accounts = await this.connection.getProgramAccounts(
-      MARGINFI_PROGRAM_ID,
-      {
-        filters: [
-          { memcmp: { offset: 0, bytes: BANK_DISCRIMINATOR.toString("base64"), encoding: "base64" } },
-          { memcmp: { offset: BANK_GROUP_OFFSET, bytes: this.marginfiGroup.toBase58() } },
-        ],
-      }
-    );
+    const stubs = await this.connection.getProgramAccounts(MARGINFI_PROGRAM_ID, {
+      filters: [
+        { memcmp: { offset: 0, bytes: BANK_DISCRIMINATOR.toString("base64"), encoding: "base64" } },
+      ],
+      dataSlice: { offset: 0, length: 0 },
+    });
 
-    for (const { pubkey, account } of accounts) {
+    log.info(`Found ${stubs.length} bank accounts — fetching data...`);
+
+    const bankPks = stubs.map((s) => s.pubkey);
+    const BATCH = 100;
+    for (let i = 0; i < bankPks.length; i += BATCH) {
+      const batch = bankPks.slice(i, i + BATCH);
+      let infos;
       try {
-        const meta = this.parseBankAccount(pubkey, account.data);
-        if (meta) {
-          this.mintToBankMeta.set(meta.mint.toBase58(), meta);
-          this.addressToBankMeta.set(meta.address.toBase58(), meta);
+        infos = await this.connection.getMultipleAccountsInfo(batch);
+      } catch (err) {
+        log.warn(`Bank batch fetch failed at offset ${i}: ${err}`);
+        continue;
+      }
+      for (let j = 0; j < batch.length; j++) {
+        const info = infos[j];
+        if (!info) continue;
+        try {
+          const meta = this.parseBankAccount(batch[j], info.data);
+          if (meta && meta.group.toBase58() === this.marginfiGroup.toBase58()) {
+            this.mintToBankMeta.set(meta.mint.toBase58(), meta);
+            this.addressToBankMeta.set(meta.address.toBase58(), meta);
+          }
+        } catch {
+          // Skip malformed bank accounts
         }
-      } catch {
-        // Skip malformed bank accounts
       }
     }
 
     log.info(`Bank cache ready – ${this.mintToBankMeta.size} banks loaded`);
+
+    if (this.config.mode === "simulate" && !this.liquidatorAccount) {
+      await this.discoverSimulateLiquidatorAccount();
+    }
+  }
+
+  /**
+   * For simulate mode: find any existing MarginFi account on mainnet to use as
+   * the liquidator account placeholder. The simulation uses sigVerify:false so
+   * we don't need authority over the account.
+   */
+  private async discoverSimulateLiquidatorAccount(): Promise<void> {
+    log.info("[SIMULATE] No liquidator account configured — discovering one from mainnet...");
+
+    const disc = anchorAccountDiscriminator("MarginfiAccount");
+
+    const results = await this.connection.getProgramAccounts(MARGINFI_PROGRAM_ID, {
+      filters: [
+        {
+          memcmp: {
+            offset: 0,
+            bytes: disc.toString("base64"),
+            encoding: "base64",
+          },
+        },
+        {
+          memcmp: {
+            offset: 8,
+            bytes: this.marginfiGroup.toBase58(),
+          },
+        },
+      ],
+      dataSlice: { offset: 0, length: 0 },
+    });
+
+    if (results.length > 0) {
+      const picked = results[0].pubkey;
+      this.liquidatorAccount = picked;
+      log.info(
+        `[SIMULATE] Using discovered MarginFi account: ${picked.toBase58()} ` +
+          `(from ${results.length} accounts)`
+      );
+    } else {
+      log.warn("[SIMULATE] No MarginFi accounts found on mainnet. Liquidation simulations will fail.");
+    }
   }
 
   // ──────────────────────────────────────────────
@@ -568,8 +630,8 @@ export class MarginFiLiquidator {
 
   /**
    * Parse a raw Bank account into BankMeta.
-   * Reads group, mint from known offsets; derives vault PDAs.
-   * Oracle key comes from overrides or from the config section of the bank data.
+   * Uses BorshCoder (IDL-based) for reliable field extraction, then derives
+   * vault PDAs deterministically from the bank address.
    */
   private parseBankAccount(
     pubkey: PublicKey,
@@ -577,14 +639,33 @@ export class MarginFiLiquidator {
   ): BankMeta | null {
     if (data.length < 80) return null;
 
-    const group = new PublicKey(
-      data.subarray(BANK_GROUP_OFFSET, BANK_GROUP_OFFSET + 32)
-    );
-    const mint = new PublicKey(
-      data.subarray(BANK_MINT_OFFSET, BANK_MINT_OFFSET + 32)
-    );
+    let group: PublicKey;
+    let mint: PublicKey;
+    let oracleKey: PublicKey = PublicKey.default;
 
-    // Derive vault PDAs deterministically
+    try {
+      const decoded: Record<string, unknown> = BANK_CODER.accounts.decode("Bank", data);
+
+      group = decoded.group as PublicKey;
+      mint = decoded.mint as PublicKey;
+
+      const config = decoded.config as Record<string, unknown> | undefined;
+      if (config) {
+        const keys = (config.oracle_keys ?? config.oracleKeys) as PublicKey[] | undefined;
+        if (keys) {
+          for (const k of keys) {
+            if (k && !k.equals(PublicKey.default)) {
+              oracleKey = k;
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      group = new PublicKey(data.subarray(BANK_GROUP_OFFSET, BANK_GROUP_OFFSET + 32));
+      mint = new PublicKey(data.subarray(BANK_MINT_OFFSET, BANK_MINT_OFFSET + 32));
+    }
+
     const [liquidityVault] = PublicKey.findProgramAddressSync(
       [Buffer.from(LIQUIDITY_VAULT_SEED), pubkey.toBuffer()],
       MARGINFI_PROGRAM_ID
@@ -598,12 +679,12 @@ export class MarginFiLiquidator {
       MARGINFI_PROGRAM_ID
     );
 
-    // Oracle: prefer explicit override, then try parsing from bank data
     const addrStr = pubkey.toBase58();
-    const oracleKey =
-      this.oracleOverrides.get(addrStr) ??
-      this.tryParseOracleFromBank(data) ??
-      PublicKey.default;
+    oracleKey = this.oracleOverrides.get(addrStr) ?? oracleKey;
+
+    if (oracleKey.equals(PublicKey.default)) {
+      oracleKey = this.tryParseOracleFromBank(data) ?? PublicKey.default;
+    }
 
     if (oracleKey.equals(PublicKey.default)) {
       log.debug(
@@ -623,19 +704,7 @@ export class MarginFiLiquidator {
     };
   }
 
-  /**
-   * Attempt to read the first oracle key from the Bank's BankConfig section.
-   *
-   * The oracle_keys field is [Pubkey; 5] inside BankConfig.  Its exact offset
-   * depends on the deployed program layout.  We scan from a conservative start
-   * and look for the first non-zero 32-byte aligned pubkey that is NOT an
-   * already-known address (program, group, mint, or vault).
-   *
-   * Returns null when heuristic fails – caller should use an override.
-   */
   private tryParseOracleFromBank(data: Buffer): PublicKey | null {
-    // BankConfig oracle_keys starts at ~offset 552 in the deployed MarginFi v2
-    // layout.  We scan a window around that area for the first plausible key.
     const SEARCH_START = 440;
     const SEARCH_END = Math.min(data.length - 32, 720);
 
@@ -646,7 +715,6 @@ export class MarginFiLiquidator {
       const candidate = new PublicKey(slice);
       const candidateStr = candidate.toBase58();
 
-      // Skip if it matches a well-known program/system address
       if (
         candidateStr === MARGINFI_PROGRAM_ID.toBase58() ||
         candidateStr === TOKEN_PROGRAM_ID.toBase58() ||
@@ -656,8 +724,6 @@ export class MarginFiLiquidator {
         continue;
       }
 
-      // Heuristic: oracle pubkeys are not in the range of known vault PDAs
-      // we already derived.  Accept the first candidate that passes.
       return candidate;
     }
 

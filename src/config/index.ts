@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-import { BotConfig } from "../types";
+import { BotConfig, BotMode } from "../types";
 import {
   DEFAULT_MAX_GAS_LAMPORTS,
   DEFAULT_MIN_PROFIT_USD,
@@ -11,6 +11,8 @@ import {
 
 dotenv.config();
 
+const VALID_MODES: BotMode[] = ["dry-run", "simulate", "live"];
+
 function requireEnv(key: string): string {
   const value = process.env[key];
   if (!value) {
@@ -21,7 +23,11 @@ function requireEnv(key: string): string {
 
 export function loadConfig(): BotConfig {
   const useDevnet = process.env.USE_DEVNET === "true";
-  const dryRun = process.env.DRY_RUN === "true";
+
+  const rawMode = (process.env.BOT_MODE ?? "dry-run").toLowerCase();
+  const mode: BotMode = VALID_MODES.includes(rawMode as BotMode)
+    ? (rawMode as BotMode)
+    : "dry-run";
 
   const defaultRpc = useDevnet
     ? "https://api.devnet.solana.com"
@@ -31,9 +37,17 @@ export function loadConfig(): BotConfig {
     ? "wss://api.devnet.solana.com"
     : "wss://api.mainnet-beta.solana.com";
 
-  const walletPrivateKey = dryRun
-    ? process.env.BOT_WALLET_PRIVATE_KEY || ""
-    : requireEnv("BOT_WALLET_PRIVATE_KEY");
+  const walletPrivateKey =
+    mode === "live"
+      ? requireEnv("BOT_WALLET_PRIVATE_KEY")
+      : process.env.BOT_WALLET_PRIVATE_KEY || "";
+
+  const liquidatorMarginfiAccount =
+    mode === "simulate"
+      ? process.env.SIMULATE_LIQUIDATOR_ACCOUNT ||
+        process.env.LIQUIDATOR_MARGINFI_ACCOUNT ||
+        undefined
+      : process.env.LIQUIDATOR_MARGINFI_ACCOUNT || undefined;
 
   return {
     rpcUrl: process.env.HELIUS_RPC_URL || process.env.SOLANA_RPC_URL || defaultRpc,
@@ -43,7 +57,7 @@ export function loadConfig(): BotConfig {
     maxGasLamports: parseInt(process.env.MAX_GAS_LAMPORTS || String(DEFAULT_MAX_GAS_LAMPORTS)),
     scanIntervalMs: parseInt(process.env.SCAN_INTERVAL_MS || String(DEFAULT_SCAN_INTERVAL_MS)),
     useDevnet,
-    dryRun,
+    mode,
     telegramBotToken: process.env.TELEGRAM_BOT_TOKEN,
     telegramChatId: process.env.TELEGRAM_CHAT_ID,
     jitoBlockEngineUrl: process.env.JITO_BLOCK_ENGINE_URL,
@@ -60,6 +74,6 @@ export function loadConfig(): BotConfig {
     maxDailyLossUsd: parseFloat(
       process.env.MAX_DAILY_LOSS_USD || String(DEFAULT_MAX_DAILY_LOSS_USD)
     ),
-    liquidatorMarginfiAccount: process.env.LIQUIDATOR_MARGINFI_ACCOUNT || undefined,
+    liquidatorMarginfiAccount,
   };
 }

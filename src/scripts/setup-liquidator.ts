@@ -21,7 +21,7 @@ const MARGINFI_PROGRAM_ID = new PublicKey(
   "MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA"
 );
 const DEFAULT_MARGINFI_GROUP = new PublicKey(
-  "4qp6Fx6tnZkY5Wropq9wUYgtFxXKwE6viZxFkut7rcAh"
+  "4qp6Fx6tnZkY5Wropq9wUYgtFxXKwE6viZxFHg3rdAG8"
 );
 
 // MarginfiAccount is zero-copy: 8-byte discriminator + account data
@@ -203,6 +203,64 @@ async function createMarginFiAccount(
   return newAccount.publicKey;
 }
 
+// ─── Simulate-mode helpers ───
+
+async function findAnyMarginFiAccount(
+  connection: Connection
+): Promise<PublicKey | null> {
+  console.log("Searching for any MarginFi account on mainnet...");
+  const accounts = await connection.getProgramAccounts(MARGINFI_PROGRAM_ID, {
+    filters: [
+      {
+        memcmp: {
+          offset: 0,
+          bytes: ACCOUNT_DISCRIMINATOR.toString("base64"),
+          encoding: "base64",
+        },
+      },
+      {
+        memcmp: {
+          offset: 8,
+          bytes: DEFAULT_MARGINFI_GROUP.toBase58(),
+        },
+      },
+    ],
+    dataSlice: { offset: 0, length: 1 },
+  });
+
+  if (accounts.length > 0) {
+    console.log(`Found ${accounts.length} MarginFi accounts — picking first.`);
+    return accounts[0].pubkey;
+  }
+  return null;
+}
+
+async function setupSimulateMode(connection: Connection): Promise<void> {
+  console.log("\n── SIMULATE MODE ──");
+  console.log("No real wallet or SOL required. Discovering a MarginFi account...\n");
+
+  const existingSim = process.env.SIMULATE_LIQUIDATOR_ACCOUNT;
+  if (existingSim && existingSim.trim().length > 0) {
+    console.log(`✔ SIMULATE_LIQUIDATOR_ACCOUNT already set: ${existingSim.slice(0, 20)}...`);
+    return;
+  }
+
+  const account = await findAnyMarginFiAccount(connection);
+  if (account) {
+    setEnvVar("SIMULATE_LIQUIDATOR_ACCOUNT", account.toBase58());
+    console.log(`✔ SIMULATE_LIQUIDATOR_ACCOUNT saved: ${account.toBase58()}`);
+  } else {
+    console.log("⚠ No MarginFi accounts found. Simulation will auto-discover at runtime.");
+  }
+
+  console.log("\n╔═══════════════════════════════════════════╗");
+  console.log("║         SIMULATE SETUP COMPLETE           ║");
+  console.log("╚═══════════════════════════════════════════╝");
+  console.log("\nNext steps:");
+  console.log("  1. Run: BOT_MODE=simulate npm run dev");
+  console.log("  2. Check logs for simulated liquidation results");
+}
+
 // ─── Main ───
 
 async function main() {
@@ -210,12 +268,6 @@ async function main() {
   console.log("║   LIQUIDATOR SETUP — Solana / MarginFi    ║");
   console.log("╚═══════════════════════════════════════════╝\n");
 
-  // Step 1: Wallet
-  const wallet = loadOrCreateWallet();
-  const walletAddress = wallet.publicKey.toBase58();
-  console.log(`\n📍 Wallet address: ${walletAddress}`);
-
-  // Step 2: Connection + balance
   const connection = getConnection();
 
   try {
@@ -225,6 +277,18 @@ async function main() {
     console.error(`✘ RPC connection failed: ${err}`);
     process.exit(1);
   }
+
+  const mode = (process.env.BOT_MODE ?? "dry-run").toLowerCase();
+
+  if (mode === "simulate") {
+    await setupSimulateMode(connection);
+    return;
+  }
+
+  // Standard setup (dry-run / live) — requires a wallet
+  const wallet = loadOrCreateWallet();
+  const walletAddress = wallet.publicKey.toBase58();
+  console.log(`\n📍 Wallet address: ${walletAddress}`);
 
   const balance = await connection.getBalance(wallet.publicKey);
   const solBalance = balance / 1e9;
@@ -272,7 +336,7 @@ async function main() {
   console.log(`║ SOL left:  ${(finalBalance / 1e9).toFixed(6)} SOL`);
   console.log("╚═══════════════════════════════════════════╝");
   console.log("\nNext steps:");
-  console.log("  1. Set DRY_RUN=false in .env");
+  console.log("  1. Set BOT_MODE=live in .env");
   console.log("  2. Run: npm run dev");
   console.log("  3. Monitor logs in bot.log and Telegram");
 }

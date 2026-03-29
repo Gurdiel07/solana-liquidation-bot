@@ -21,12 +21,23 @@ export function getConnection(config: BotConfig): Connection {
 
 export function getWallet(config: BotConfig): Keypair {
   if (!wallet) {
-    try {
-      const secretKey = bs58.decode(config.walletPrivateKey);
-      wallet = Keypair.fromSecretKey(secretKey);
-      log.info(`Wallet loaded: ${wallet.publicKey.toBase58().slice(0, 8)}...`);
-    } catch {
-      throw new Error("Invalid wallet private key. Must be base58 encoded.");
+    if (config.walletPrivateKey) {
+      try {
+        const secretKey = bs58.decode(config.walletPrivateKey);
+        wallet = Keypair.fromSecretKey(secretKey);
+        log.info(`Wallet loaded: ${wallet.publicKey.toBase58().slice(0, 8)}...`);
+      } catch {
+        throw new Error("Invalid wallet private key. Must be base58 encoded.");
+      }
+    } else if (config.mode === "simulate" || config.mode === "dry-run") {
+      wallet = Keypair.generate();
+      log.info(
+        `Temporary keypair for ${config.mode}: ${wallet.publicKey.toBase58().slice(0, 8)}...`
+      );
+    } else {
+      throw new Error(
+        "BOT_WALLET_PRIVATE_KEY required for live mode. Set it in .env."
+      );
     }
   }
   return wallet;

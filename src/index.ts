@@ -52,7 +52,7 @@ function passesSafeStartGuards(
   opp: LiquidationOpportunity,
   state: SafeStartState
 ): { ok: boolean; reason?: string } {
-  if (config.dryRun) return { ok: true };
+  if (config.mode !== "live") return { ok: true };
 
   checkDailyReset(state);
 
@@ -99,7 +99,7 @@ async function recordFailedGas(
 }
 
 function logSafeStartLimits(config: BotConfig): void {
-  if (config.dryRun) return;
+  if (config.mode !== "live") return;
 
   log.info("─── Safe-start guards (LIVE MODE) ───");
   log.info(`  MAX_SINGLE_LIQUIDATION_USD: $${config.maxSingleLiquidationUsd}`);
@@ -119,11 +119,13 @@ async function main() {
 
   const config = loadConfig();
 
-  if (config.dryRun) {
-    log.info("*** DRY-RUN MODE — no transactions will be sent ***");
-  } else {
-    logSafeStartLimits(config);
-  }
+  const MODE_BANNERS: Record<string, string> = {
+    "dry-run":  "*** DRY-RUN MODE — no transactions will be built or sent ***",
+    simulate:   "*** SIMULATE MODE — transactions built and simulated against mainnet (not sent) ***",
+    live:       "*** LIVE MODE — real transactions will be sent ***",
+  };
+  log.info(MODE_BANNERS[config.mode]);
+  logSafeStartLimits(config);
 
   // Preflight checks
   const rpcOk = await checkRpcHealth(config);
@@ -132,7 +134,7 @@ async function main() {
     process.exit(1);
   }
 
-  if (!config.dryRun) {
+  if (config.mode === "live") {
     const solBalance = await getSOLBalance(config);
     log.info(`Wallet SOL balance: ${solBalance.toFixed(4)} SOL`);
 
@@ -148,7 +150,7 @@ async function main() {
   const safeState = newSafeStartState();
 
   let executor: Executor | null = null;
-  if (!config.dryRun) {
+  if (config.mode !== "dry-run") {
     executor = new Executor(config);
     await executor.initialize();
   }
@@ -174,7 +176,7 @@ async function main() {
       `Opportunities: ${stats.opportunitiesFound} | ` +
       `Liquidations: ${stats.liquidationsSuccessful}/${stats.liquidationsAttempted} | ` +
       `Profit: $${stats.totalProfitUsd.toFixed(2)}` +
-      (!config.dryRun ? ` | DailyLoss: $${safeState.dailyGasLossUsd.toFixed(2)}` : "")
+      (config.mode === "live" ? ` | DailyLoss: $${safeState.dailyGasLossUsd.toFixed(2)}` : "")
     );
     riskManager.cleanup();
   }, 60_000);
@@ -197,7 +199,7 @@ async function main() {
         continue;
       }
 
-      if (config.dryRun) {
+      if (config.mode === "dry-run") {
         log.info(
           `[DRY-RUN] Would liquidate ${opp.position.id} — ` +
           `debt: $${opp.debtToRepay.valueUsd.toFixed(2)}, ` +
@@ -210,12 +212,25 @@ async function main() {
         continue;
       }
 
+      // simulate & live — both go through the executor
       riskManager.markAttempted(opp.position.id);
       stats.liquidationsAttempted++;
 
       const result = await executor!.execute(opp);
 
-      if (result.status === TxStatus.CONFIRMED && result.actualProfitUsd) {
+      if (result.status === TxStatus.SIMULATED) {
+        if (!result.error) {
+          stats.liquidationsSuccessful++;
+          log.info(
+            `[SIMULATE] TX would succeed for ${opp.position.id} ` +
+            `(${result.simulationUnitsConsumed ?? "?"} CU)`
+          );
+        } else {
+          log.warn(
+            `[SIMULATE] TX would fail for ${opp.position.id}: ${result.error}`
+          );
+        }
+      } else if (result.status === TxStatus.CONFIRMED && result.actualProfitUsd) {
         stats.liquidationsSuccessful++;
         stats.totalProfitUsd = stats.totalProfitUsd.plus(result.actualProfitUsd);
         await notifyLiquidationSuccess(config, result);
