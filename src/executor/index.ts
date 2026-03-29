@@ -53,34 +53,57 @@ export class Executor {
     );
 
     try {
-      const instructions = await this.buildLiquidationInstructions(opportunity);
+      let instructions: TransactionInstruction[];
+      let usedFlashLoan = false;
+      let cuLimit = 400_000;
+
+      if (opportunity.position.protocol === Protocol.MARGINFI) {
+        try {
+          instructions = await this.marginfiLiquidator.buildFlashLoanLiquidationTx(opportunity);
+          usedFlashLoan = true;
+          cuLimit = 1_400_000;
+        } catch (flErr) {
+          const msg = flErr instanceof Error ? flErr.message : String(flErr);
+          log.warn(`[FLASH_LOAN] Build failed, falling back to normal: ${msg}`);
+          instructions = await this.buildLiquidationInstructions(opportunity);
+        }
+      } else {
+        instructions = await this.buildLiquidationInstructions(opportunity);
+      }
 
       if (instructions.length === 0) {
         return this.failResult(opportunity, "No instructions built (protocol not yet implemented)");
       }
 
-      const tx = this.buildTransaction(instructions);
+      const tx = this.buildTransaction(instructions, cuLimit);
 
       const { blockhash } = await this.connection.getLatestBlockhash("confirmed");
       tx.recentBlockhash = blockhash;
       tx.feePayer = this.wallet.publicKey;
 
+      let result: LiquidationResult;
       if (this.config.mode === "simulate") {
-        return this.simulateTransaction(tx, opportunity);
+        result = await this.simulateTransaction(tx, opportunity);
+      } else {
+        result = await this.sendTransaction(tx, opportunity);
       }
 
-      return this.sendTransaction(tx, opportunity);
+      result.useFlashLoan = usedFlashLoan;
+      return result;
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       return this.failResult(opportunity, errorMsg);
     }
   }
 
-  private buildTransaction(instructions: TransactionInstruction[]): Transaction {
+  private buildTransaction(
+    instructions: TransactionInstruction[],
+    cuLimit = 400_000
+  ): Transaction {
     const tx = new Transaction();
 
     tx.add(
-      ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
+      ComputeBudgetProgram.setComputeUnitLimit({ units: cuLimit }),
       ComputeBudgetProgram.setComputeUnitPrice({
         microLamports: this.config.maxGasLamports,
       })

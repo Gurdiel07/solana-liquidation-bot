@@ -130,6 +130,25 @@ export class MarginFiLiquidator {
   /** Manual oracle overrides keyed by bank address */
   private oracleOverrides: Map<string, PublicKey>;
 
+  get liquidatorAccountKey(): PublicKey | null {
+    return this.liquidatorAccount;
+  }
+  get group(): PublicKey {
+    return this.marginfiGroup;
+  }
+  get walletKeypair(): Keypair {
+    return this.wallet;
+  }
+  get conn(): Connection {
+    return this.connection;
+  }
+  get banksByMint(): ReadonlyMap<string, BankMeta> {
+    return this.mintToBankMeta;
+  }
+  get banksByAddress(): ReadonlyMap<string, BankMeta> {
+    return this.addressToBankMeta;
+  }
+
   constructor(config: BotConfig, options?: MarginFiLiquidatorOptions) {
     this.config = config;
     this.connection = getConnection(config);
@@ -379,6 +398,27 @@ export class MarginFiLiquidator {
     return instructions;
   }
 
+  /**
+   * Build a flash-loan-powered liquidation instruction sequence.
+   * Delegates to FlashLoanBuilder for the atomic TX structure.
+   * @param ixOffset Number of IXs prepended by the caller (e.g. 2 for compute budget)
+   */
+  async buildFlashLoanLiquidationTx(
+    opportunity: LiquidationOpportunity,
+    ixOffset = 2
+  ): Promise<TransactionInstruction[]> {
+    if (!this.liquidatorAccount) {
+      throw new Error(
+        "Liquidator MarginFi account not configured. " +
+          "Set LIQUIDATOR_MARGINFI_ACCOUNT env or call setLiquidatorAccount()."
+      );
+    }
+
+    const { FlashLoanBuilder } = await import("./flash-loan-builder");
+    const builder = new FlashLoanBuilder(this);
+    return builder.buildFlashLoanLiquidation(opportunity, ixOffset);
+  }
+
   // ──────────────────────────────────────────────
   // Instruction builders
   // ──────────────────────────────────────────────
@@ -403,7 +443,7 @@ export class MarginFiLiquidator {
    *
    * Data: [8B discriminator][8B asset_amount u64 LE][1B liquidatee_accounts][1B liquidator_accounts]
    */
-  private buildLiquidateIx(params: {
+  buildLiquidateIx(params: {
     assetBank: BankMeta;
     liabBank: BankMeta;
     liquidateeAccount: PublicKey;
@@ -495,7 +535,7 @@ export class MarginFiLiquidator {
    *
    * Data: [8B discriminator][8B amount u64 LE][1B withdraw_all flag]
    */
-  private buildWithdrawIx(params: {
+  buildWithdrawIx(params: {
     bank: BankMeta;
     amount: bigint;
     destinationAta: PublicKey;
@@ -547,7 +587,7 @@ export class MarginFiLiquidator {
    * Fetch swap instructions from Jupiter v6 API.
    * Returns setup IXs + swap IX + cleanup IXs (all parsed into web3 format).
    */
-  private async buildJupiterSwapIxs(
+  async buildJupiterSwapIxs(
     inputMint: PublicKey,
     outputMint: PublicKey,
     amountRaw: string,
@@ -625,7 +665,7 @@ export class MarginFiLiquidator {
   /**
    * Look up BankMeta by token mint. Tries cache first, then fetches on-chain.
    */
-  private async resolveBankForMint(
+  async resolveBankForMint(
     mint: PublicKey
   ): Promise<BankMeta | null> {
     const mintStr = mint.toBase58();
@@ -749,7 +789,7 @@ export class MarginFiLiquidator {
    * where the account has active (non-zero) balances.  These are needed as
    * "observation accounts" in the liquidation remaining accounts.
    */
-  private async extractActiveBankKeys(
+  async extractActiveBankKeys(
     marginfiAccount: PublicKey
   ): Promise<PublicKey[]> {
     const accountInfo = await this.connection.getAccountInfo(marginfiAccount);
@@ -783,7 +823,7 @@ export class MarginFiLiquidator {
    * Build AccountMeta[] for observation / remaining accounts.
    * For each active bank key: include [bank_address, oracle_key].
    */
-  private async buildObservationMetas(
+  async buildObservationMetas(
     bankKeys: PublicKey[]
   ): Promise<AccountMeta[]> {
     const metas: AccountMeta[] = [];

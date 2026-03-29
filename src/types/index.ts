@@ -55,6 +55,8 @@ export interface LiquidationOpportunity {
   liquidationBonusPct: number;
   /** totalCollateralUsd / totalDebtUsd — values < 0.5 indicate uncertain pricing */
   collateralCoverageRatio: BigNumber;
+  /** Estimated flash loan fee (0.05% of debt) factored into netProfitUsd */
+  flashLoanFeeUsd?: BigNumber;
   priority: number; // higher = more urgent
   timestamp: number;
 }
@@ -83,6 +85,7 @@ export interface LiquidationResult {
   executedAt: number;
   simulationLogs?: string[];
   simulationUnitsConsumed?: number;
+  useFlashLoan?: boolean;
 }
 
 // ─── Bot State ───

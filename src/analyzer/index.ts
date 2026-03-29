@@ -66,7 +66,10 @@ export class Analyzer {
     // Estimate gas cost (~5000 lamports * SOL price, rough estimate)
     const estimatedGasCost = new BigNumber(0.001); // ~$0.001 on Solana
 
-    const netProfit = grossProfit.minus(estimatedGasCost);
+    // Flash loan fee: ~0.05% of borrowed (debt) amount
+    const flashLoanFee = maxRepayable.times(0.0005);
+
+    const netProfit = grossProfit.minus(estimatedGasCost).minus(flashLoanFee);
 
     // Warn when most collateral may lack price data (coverage < 50% of debt)
     if (position.totalCollateralUsd.lt(debtToRepay.valueUsd.times(0.5))) {
@@ -95,6 +98,7 @@ export class Analyzer {
       netProfitUsd: netProfit,
       liquidationBonusPct: bonusPct * 100,
       collateralCoverageRatio,
+      flashLoanFeeUsd: flashLoanFee,
       priority,
       timestamp: Date.now(),
     };
