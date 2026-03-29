@@ -11,10 +11,14 @@ import {
   LiquidationResult,
   TxStatus,
   BotConfig,
+  Protocol,
 } from "../types";
 import BigNumber from "bignumber.js";
 import { getConnection, getWallet } from "../utils/rpc";
 import { createModuleLogger } from "../utils/logger";
+import { MarginFiLiquidator } from "./marginfi-liquidator";
+
+export { MarginFiLiquidator } from "./marginfi-liquidator";
 
 const log = createModuleLogger("EXECUTOR");
 
@@ -22,11 +26,21 @@ export class Executor {
   private connection: Connection;
   private wallet: Keypair;
   private config: BotConfig;
+  private marginfiLiquidator: MarginFiLiquidator;
 
   constructor(config: BotConfig) {
     this.config = config;
     this.connection = getConnection(config);
     this.wallet = getWallet(config);
+    this.marginfiLiquidator = new MarginFiLiquidator(config);
+  }
+
+  /**
+   * Warm protocol-specific caches. Call once at startup.
+   */
+  async initialize(): Promise<void> {
+    await this.marginfiLiquidator.initialize();
+    log.info("Executor initialized");
   }
 
   /**
@@ -99,21 +113,27 @@ export class Executor {
 
   /**
    * Build protocol-specific liquidation instructions.
-   * Each protocol has different instruction layouts.
+   * Routes to the appropriate protocol-specific builder.
    *
    * TODO: Implement per-protocol:
-   * - MarginFi: liquidate instruction via marginfi-v2 program
    * - Solend: liquidateObligation instruction
    * - Kamino: liquidate via klend program
    */
   private async buildLiquidationInstructions(
     opportunity: LiquidationOpportunity
   ): Promise<TransactionInstruction[]> {
-    log.warn(
-      `Instruction builder for ${opportunity.position.protocol} not yet implemented. ` +
-      `This is where protocol-specific TX construction goes.`
-    );
-    return [];
+    switch (opportunity.position.protocol) {
+      case Protocol.MARGINFI:
+        return this.marginfiLiquidator.buildLiquidationInstructions(opportunity);
+
+      case Protocol.SOLEND:
+      case Protocol.KAMINO:
+      default:
+        log.warn(
+          `Instruction builder for ${opportunity.position.protocol} not yet implemented.`
+        );
+        return [];
+    }
   }
 
   private failResult(

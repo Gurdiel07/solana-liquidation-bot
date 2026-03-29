@@ -37,6 +37,8 @@ async function main() {
   const executor = new Executor(config);
   const riskManager = new RiskManager(config);
 
+  await executor.initialize();
+
   const stats: BotStats = {
     startedAt: Date.now(),
     totalScans: 0,
