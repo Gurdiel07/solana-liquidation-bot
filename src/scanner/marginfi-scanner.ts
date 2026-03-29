@@ -1,26 +1,65 @@
 import { Connection, PublicKey, Keypair } from "@solana/web3.js";
 import {
-  MarginfiClient,
-  MarginfiAccountWrapper,
+  Bank,
+  MarginfiAccount,
   getConfig,
-  MarginRequirementType,
   MARGINFI_IDL,
 } from "@mrgnlabs/marginfi-client-v2";
-import { NodeWallet } from "@mrgnlabs/mrgn-common";
+import { BorshCoder } from "@coral-xyz/anchor";
 import BigNumber from "bignumber.js";
+import { createHash } from "crypto";
 import { Position, Protocol, AssetAmount } from "../types";
 import { TOKEN_MINTS } from "../config/constants";
 import { IProtocolScanner } from "./protocol-scanner";
 import { createModuleLogger } from "../utils/logger";
+import { getTokenPriceUsd } from "../utils/price-feed";
 
 const log = createModuleLogger("MARGINFI");
 
 const MAX_ACCOUNTS = 500;
 const BATCH_SIZE = 100;
 
+const MARGINFI_CONFIG = getConfig("production");
+const PROGRAM_ID = MARGINFI_CONFIG.programId;
+const GROUP_PK = MARGINFI_CONFIG.groupPk;
+const CODER = new BorshCoder(MARGINFI_IDL);
+
+const BANK_DISCRIMINATOR = createHash("sha256")
+  .update("account:Bank")
+  .digest()
+  .subarray(0, 8);
+
+const ACCOUNT_DISCRIMINATOR = createHash("sha256")
+  .update("account:MarginfiAccount")
+  .digest()
+  .subarray(0, 8);
+
+/**
+ * Convert Anchor-decoded snake_case fields to camelCase
+ * so they match the SDK's expected BankRaw / MarginfiAccountRaw shapes.
+ */
+function snakeToCamel(obj: unknown): any {
+  if (obj === null || obj === undefined || typeof obj !== "object") return obj;
+  if (Array.isArray(obj)) return obj.map(snakeToCamel);
+  if (obj instanceof PublicKey) return obj;
+  if (Buffer.isBuffer(obj)) return obj;
+  const ctor = (obj as any).constructor;
+  if (ctor && ctor.name === "BN") return obj;
+
+  const result: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(obj)) {
+    const camel = key.replace(/_([a-z0-9])/g, (_, c: string) =>
+      c.toUpperCase()
+    );
+    result[camel] = snakeToCamel(val);
+  }
+  return result;
+}
+
 export class MarginFiScanner implements IProtocolScanner {
   readonly protocol = Protocol.MARGINFI;
-  private client: MarginfiClient | null = null;
+  private bankMap = new Map<string, Bank>();
+  private banksLoaded = false;
 
   async fetchAllPositions(connection: Connection): Promise<Position[]> {
     return this.scanPositions(connection, Infinity);
@@ -33,25 +72,59 @@ export class MarginFiScanner implements IProtocolScanner {
     return this.scanPositions(connection, maxHealthFactor);
   }
 
-  private async ensureClient(connection: Connection): Promise<MarginfiClient> {
-    if (this.client) return this.client;
+  private async loadBanks(connection: Connection): Promise<void> {
+    if (this.banksLoaded) return;
 
-    log.info("Initializing MarginFi SDK client...");
+    log.info("Loading MarginFi bank data...");
     const start = Date.now();
-    const config = getConfig("production");
-    // Cast through `any` to bridge @solana/web3.js version mismatch
-    // between our project and the SDK's bundled dependency.
-    const wallet = new NodeWallet(Keypair.generate() as any) as any;
 
-    this.client = await MarginfiClient.fetch(
-      config,
-      wallet,
-      connection as any,
-      { readOnly: true }
+    const bankStubs = await connection.getProgramAccounts(PROGRAM_ID, {
+      filters: [
+        {
+          memcmp: {
+            offset: 0,
+            bytes: BANK_DISCRIMINATOR.toString("base64"),
+            encoding: "base64",
+          },
+        },
+      ],
+      dataSlice: { offset: 0, length: 0 },
+    });
+
+    const bankPks = bankStubs.map((s) => s.pubkey);
+    log.info(`Found ${bankPks.length} bank accounts`);
+
+    for (let i = 0; i < bankPks.length; i += BATCH_SIZE) {
+      const batch = bankPks.slice(i, i + BATCH_SIZE);
+      let infos;
+      try {
+        infos = await connection.getMultipleAccountsInfo(batch);
+      } catch (err) {
+        log.error(`Bank batch fetch failed at offset ${i}: ${err}`);
+        continue;
+      }
+
+      for (let j = 0; j < batch.length; j++) {
+        const info = infos[j];
+        if (!info) continue;
+        try {
+          const rawSnake = CODER.accounts.decode("Bank", info.data);
+          const rawCamel = snakeToCamel(rawSnake);
+
+          if (!rawCamel.group?.equals(GROUP_PK)) continue;
+
+          const bank = Bank.fromAccountParsed(batch[j], rawCamel);
+          this.bankMap.set(batch[j].toBase58(), bank);
+        } catch {
+          // skip malformed banks
+        }
+      }
+    }
+
+    this.banksLoaded = true;
+    log.info(
+      `Loaded ${this.bankMap.size} banks for group ${GROUP_PK.toBase58().slice(0, 8)}... (${Date.now() - start}ms)`
     );
-
-    log.info(`MarginFi SDK client ready (${Date.now() - start}ms)`);
-    return this.client;
   }
 
   private async scanPositions(
@@ -61,32 +134,44 @@ export class MarginFiScanner implements IProtocolScanner {
     const start = Date.now();
 
     try {
-      const client = await this.ensureClient(connection);
+      await this.loadBanks(connection);
 
-      log.info("Fetching MarginFi account addresses...");
-      let addresses: PublicKey[];
-      try {
-        addresses = await client.getAllMarginfiAccountAddresses();
-      } catch (err) {
-        log.error(`Failed to fetch account addresses: ${err}`);
-        return [];
-      }
+      log.info("Fetching MarginFi account keys...");
+      const stubs = await connection.getProgramAccounts(PROGRAM_ID, {
+        filters: [
+          {
+            memcmp: {
+              offset: 0,
+              bytes: ACCOUNT_DISCRIMINATOR.toString("base64"),
+              encoding: "base64",
+            },
+          },
+          {
+            memcmp: {
+              offset: 8,
+              bytes: GROUP_PK.toBase58(),
+            },
+          },
+        ],
+        dataSlice: { offset: 0, length: 0 },
+      });
 
+      let pubkeys = stubs.map((s) => s.pubkey);
       log.info(
-        `Found ${addresses.length} accounts (${Date.now() - start}ms)`
+        `Found ${pubkeys.length} accounts (${Date.now() - start}ms)`
       );
 
-      if (addresses.length > MAX_ACCOUNTS) {
+      if (pubkeys.length > MAX_ACCOUNTS) {
         log.warn(
-          `Processing first ${MAX_ACCOUNTS} of ${addresses.length} accounts`
+          `Processing first ${MAX_ACCOUNTS} of ${pubkeys.length} accounts`
         );
-        addresses = addresses.slice(0, MAX_ACCOUNTS);
+        pubkeys = pubkeys.slice(0, MAX_ACCOUNTS);
       }
 
       const positions: Position[] = [];
 
-      for (let i = 0; i < addresses.length; i += BATCH_SIZE) {
-        const batch = addresses.slice(i, i + BATCH_SIZE);
+      for (let i = 0; i < pubkeys.length; i += BATCH_SIZE) {
+        const batch = pubkeys.slice(i, i + BATCH_SIZE);
 
         let infos;
         try {
@@ -101,16 +186,20 @@ export class MarginFiScanner implements IProtocolScanner {
           if (!info) continue;
 
           try {
-            const mfiAccount = MarginfiAccountWrapper.fromAccountDataRaw(
-              batch[j] as any,
-              client,
-              info.data,
-              MARGINFI_IDL
+            const rawSnake = CODER.accounts.decode(
+              "MarginfiAccount",
+              info.data
             );
-            const position = this.toPosition(mfiAccount, client);
+            const rawCamel = snakeToCamel(rawSnake);
+            const mfiAccount = MarginfiAccount.fromAccountParsed(
+              batch[j],
+              rawCamel
+            );
+
+            const position = await this.toPosition(mfiAccount);
             if (position) positions.push(position);
           } catch {
-            // Skip malformed / incompatible accounts
+            // skip malformed accounts
           }
         }
       }
@@ -133,60 +222,52 @@ export class MarginFiScanner implements IProtocolScanner {
   }
 
   /**
-   * Convert a MarginFi SDK account wrapper into our Position type.
-   * Uses the SDK's share→asset conversion and oracle prices for
-   * accurate USD values — no manual offset parsing needed.
+   * Convert a deserialized MarginFi account into our Position type.
+   * Uses the SDK's share→asset conversion and our Pyth price feed for
+   * accurate USD values.
    */
-  private toPosition(
-    mfiAccount: MarginfiAccountWrapper,
-    client: MarginfiClient
-  ): Position | null {
+  private async toPosition(
+    mfiAccount: MarginfiAccount
+  ): Promise<Position | null> {
     const collateral: AssetAmount[] = [];
     const debt: AssetAmount[] = [];
     let totalCollateralUsd = new BigNumber(0);
     let totalDebtUsd = new BigNumber(0);
 
     for (const balance of mfiAccount.activeBalances) {
-      const bank = client.getBankByPk(balance.bankPk);
+      const bank = this.bankMap.get(balance.bankPk.toBase58());
       if (!bank) continue;
 
-      const oraclePrice = client.getOraclePriceByBank(bank.address);
-      if (!oraclePrice) continue;
-
-      const { assets: assetUsd, liabilities: liabUsd } =
-        balance.computeUsdValue(
-          bank,
-          oraclePrice,
-          MarginRequirementType.Equity
-        );
       const { assets: assetQty, liabilities: liabQty } =
         balance.computeQuantityUi(bank);
 
-      const symbol =
-        bank.tokenSymbol || this.mintToSymbol(bank.mint) || "UNKNOWN";
+      const priceUsd = await getTokenPriceUsd(bank.mint);
+      const symbol = this.mintToSymbol(bank.mint) || "UNKNOWN";
 
       if (assetQty.gt(0)) {
+        const valueUsd = assetQty.times(priceUsd);
         collateral.push({
           mint: bank.mint,
           symbol,
           amount: assetQty,
           decimals: bank.mintDecimals,
-          priceUsd: assetUsd.div(assetQty),
-          valueUsd: assetUsd,
+          priceUsd,
+          valueUsd,
         });
-        totalCollateralUsd = totalCollateralUsd.plus(assetUsd);
+        totalCollateralUsd = totalCollateralUsd.plus(valueUsd);
       }
 
       if (liabQty.gt(0)) {
+        const valueUsd = liabQty.times(priceUsd);
         debt.push({
           mint: bank.mint,
           symbol,
           amount: liabQty,
           decimals: bank.mintDecimals,
-          priceUsd: liabUsd.div(liabQty),
-          valueUsd: liabUsd,
+          priceUsd,
+          valueUsd,
         });
-        totalDebtUsd = totalDebtUsd.plus(liabUsd);
+        totalDebtUsd = totalDebtUsd.plus(valueUsd);
       }
     }
 
