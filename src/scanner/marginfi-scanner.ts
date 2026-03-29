@@ -227,10 +227,10 @@ export class MarginFiScanner implements IProtocolScanner {
     for (let i = 0; i < numBalances && i < 16; i++) {
       const offset = BALANCE_START + i * BALANCE_ENTRY_SIZE;
 
-      // Check if balance entry is active (non-zero bank pubkey)
+      // Skip inactive entries: all-zero bank key OR System Program (11111111…11)
+      // Both encode to 32 zero bytes, so the single check covers both cases.
       const bankKey = data.subarray(offset + 8, offset + 40);
-      const isActive = !bankKey.every((b) => b === 0);
-      if (!isActive) continue;
+      if (bankKey.every((b) => b === 0)) continue;
 
       // Read asset shares (collateral) - u64 at offset+40 within entry
       const assetSharesLow = data.readBigUInt64LE(offset + 40);

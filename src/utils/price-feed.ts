@@ -12,25 +12,57 @@ const PRICE_STALENESS_SECS = 60;
 const PRICE_CACHE_TTL_MS = 10_000;
 
 // ─── Pyth Feed IDs (hex, no 0x prefix) ───
-// Verified against https://hermes.pyth.network/v2/price_feeds
+// Verified against https://hermes.pyth.network/v2/price_feeds?asset_type=crypto
 
 const PYTH_FEED_IDS: Record<string, string> = {
+  // Core
   [TOKEN_MINTS.SOL.toBase58()]:
     "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
   [TOKEN_MINTS.USDC.toBase58()]:
     "eaa020c61cc479712813461ce153894a96a6c00b21ed0cfc2798d1f9a9e9c94a",
   [TOKEN_MINTS.USDT.toBase58()]:
     "2b89b9dc8fdf9f34709a5b106b472f0f39bb6ca9ce04b0fd7f2e971688e2e53b",
-  [TOKEN_MINTS.BONK.toBase58()]:
-    "72b021217ca3fe68922a19aaf990109cb9d84e9ad004b4d2025ad6f529314419",
-  [TOKEN_MINTS.JTO.toBase58()]:
-    "b43660a5f790c69354b0729a5ef9d50d68f1df92107540210b9cccba1f947cc2",
+  // LSTs
   [TOKEN_MINTS.MSOL.toBase58()]:
     "c2289a6a43d2ce91c6f55caec370f4acc38a2ed477f58813334c6d03749ff2a4",
   [TOKEN_MINTS.BSOL.toBase58()]:
     "89875379e70f8fbadc17aef315adf3a8d5d160b811435537e03c97e8aac97d9c",
   [TOKEN_MINTS.JITOSOL.toBase58()]:
     "67be9f519b95cf24338801051f9a808eff0a578ccb388db73b7f6fe1de019ffb",
+  [TOKEN_MINTS.INF.toBase58()]:
+    "f51570985c642c49c2d6e50156390fdba80bb6d5f7fa389d2f012ced4f7d208f",
+  // Memecoins / governance
+  [TOKEN_MINTS.BONK.toBase58()]:
+    "72b021217ca3fe68922a19aaf990109cb9d84e9ad004b4d2025ad6f529314419",
+  [TOKEN_MINTS.WIF.toBase58()]:
+    "4ca4beeca86f0d164160323817a4e42b10010a724c2217c6ee41b54cd4cc61fc",
+  // DeFi protocol tokens
+  [TOKEN_MINTS.JTO.toBase58()]:
+    "b43660a5f790c69354b0729a5ef9d50d68f1df92107540210b9cccba1f947cc2",
+  [TOKEN_MINTS.JUP.toBase58()]:
+    "0a0408d619e9380abad35060f9192039ed5042fa6f82301d0e48bb52be830996",
+  [TOKEN_MINTS.PYTH.toBase58()]:
+    "0bbf28e9a841a1cc788f6a361b17ca072d0ea3098a1e5df1c3922d06719579ff",
+  [TOKEN_MINTS.ORCA.toBase58()]:
+    "37505261e557e251290b8c8899453064e8d760ed5c65a779726f2490980da74c",
+  [TOKEN_MINTS.RAY.toBase58()]:
+    "91568baa8beb53db23eb3fb7f22c6e8bd303d103919e19733f2bb642d3e7987a",
+  [TOKEN_MINTS.MNDE.toBase58()]:
+    "3607bf4d7b78666bd3736c7aacaf2fd2bc56caa8667d3224971ebe3c0623292a",
+  [TOKEN_MINTS.HNT.toBase58()]:
+    "649fdd7ec08e8e2a20f425729854e90293dcbe2376abc47197a14da6ff339756",
+  // Stablecoins
+  [TOKEN_MINTS.USDS.toBase58()]:
+    "77f0971af11cc8bac224917275c1bf55f2319ed5c654a1ca955c82fa2d297ea1",
+  [TOKEN_MINTS.PYUSD.toBase58()]:
+    "c1da1b73d7f01e7ddd54b3766cf7fcd644395ad14f70aa706ec5384c59e76692",
+  // Wormhole-wrapped assets (use the canonical price feed for each underlying)
+  [TOKEN_MINTS.WBTC.toBase58()]:
+    "c9d8b075a5c69303365ae23633d4e085199bf5c520a3b90fed1322a0342ffc33",
+  [TOKEN_MINTS.WETH.toBase58()]:
+    "9d4294bbcd1174d6f2003ec365831e64cc31d9f6f15a2b85399db8d5000960f6",
+  [TOKEN_MINTS.TBTC.toBase58()]:
+    "56a3121958b01f99fdc4e1fd01e81050602c7ace3a571918bb55c6a96657cca9",
 };
 
 const FEED_TO_MINT = new Map<string, string>();
@@ -49,6 +81,7 @@ interface CachedPrice {
 
 let connection: PriceServiceConnection | null = null;
 const priceCache = new Map<string, CachedPrice>();
+const warnedMints = new Set<string>();
 
 // ─── Public API ───
 
@@ -122,7 +155,10 @@ export async function getTokenPriceUsd(mint: PublicKey): Promise<BigNumber> {
 
   const feedId = PYTH_FEED_IDS[mintStr];
   if (!feedId) {
-    log.warn(`No Pyth feed for mint ${mintStr.slice(0, 8)}...`);
+    if (!warnedMints.has(mintStr)) {
+      warnedMints.add(mintStr);
+      log.warn(`No Pyth feed configured for mint ${mintStr}`);
+    }
     return new BigNumber(0);
   }
 

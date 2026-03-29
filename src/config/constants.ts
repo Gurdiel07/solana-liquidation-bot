@@ -30,25 +30,67 @@ export const PROTOCOL_CONFIGS: Record<Protocol, ProtocolConfig> = {
 // ─── Known Token Mints ───
 
 export const TOKEN_MINTS = {
+  // Core
   SOL: new PublicKey("So11111111111111111111111111111111111111112"),
   USDC: new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
   USDT: new PublicKey("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"),
-  BONK: new PublicKey("DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"),
-  JTO: new PublicKey("jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL"),
+  // LSTs
   MSOL: new PublicKey("mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So"),
   BSOL: new PublicKey("bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1"),
   JITOSOL: new PublicKey("J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn"),
+  INF: new PublicKey("5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm"),
+  LST: new PublicKey("LSTxxxnJzKDFSLr4dUkPcmCf5VyryEqzxLxv4uUGkEb"),
+  // Memecoins / governance
+  BONK: new PublicKey("DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"),
+  WIF: new PublicKey("EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm"),
+  // DeFi protocol tokens
+  JTO: new PublicKey("jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL"),
+  JUP: new PublicKey("JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN"),
+  PYTH: new PublicKey("HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3"),
+  ORCA: new PublicKey("orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE"),
+  RAY: new PublicKey("4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"),
+  MNDE: new PublicKey("MNDEFzGvMt87ueuHvVU9VcTqsAP5b3fTGPsHuuPA5ey"),
+  HNT: new PublicKey("hntyVP6YFm1Hg25TN9WGLqM12b8TQmcknKrdu1oxWux"),
+  STEP: new PublicKey("StepAscQoEioFxxWGnh2sLBDFp9d8rvKz2Yp39iDpyT"),
+  // Stablecoins
+  USDS: new PublicKey("USDSwr9ApdHk5bvJKMjzff41FfuX8bSxdKcR81vTwcA"),
+  PYUSD: new PublicKey("2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo"),
+  // Wormhole-wrapped assets
+  WBTC: new PublicKey("3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh"),
+  WETH: new PublicKey("7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs"),
+  TBTC: new PublicKey("6DNSN2BJsaPFdFFc1zP37kkeNe4Usc1Sqkzr9C9vPWcU"),
 } as const;
 
 export const TOKEN_DECIMALS: Record<string, number> = {
+  // Core
   SOL: 9,
   USDC: 6,
   USDT: 6,
-  BONK: 5,
-  JTO: 9,
+  // LSTs
   MSOL: 9,
   BSOL: 9,
   JITOSOL: 9,
+  INF: 9,
+  LST: 9,
+  // Memecoins / governance
+  BONK: 5,
+  WIF: 6,
+  // DeFi protocol tokens
+  JTO: 9,
+  JUP: 6,
+  PYTH: 6,
+  ORCA: 6,
+  RAY: 6,
+  MNDE: 9,
+  HNT: 8,
+  STEP: 9,
+  // Stablecoins
+  USDS: 6,
+  PYUSD: 6,
+  // Wormhole-wrapped assets
+  WBTC: 8,
+  WETH: 8,
+  TBTC: 8,
 };
 
 // ─── Price Feed ───
