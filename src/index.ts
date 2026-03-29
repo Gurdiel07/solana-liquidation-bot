@@ -17,6 +17,10 @@ async function main() {
 
   const config = loadConfig();
 
+  if (config.dryRun) {
+    log.info("*** DRY-RUN MODE — no transactions will be sent ***");
+  }
+
   // Preflight checks
   const rpcOk = await checkRpcHealth(config);
   if (!rpcOk) {
@@ -24,20 +28,25 @@ async function main() {
     process.exit(1);
   }
 
-  const solBalance = await getSOLBalance(config);
-  log.info(`Wallet SOL balance: ${solBalance.toFixed(4)} SOL`);
+  if (!config.dryRun) {
+    const solBalance = await getSOLBalance(config);
+    log.info(`Wallet SOL balance: ${solBalance.toFixed(4)} SOL`);
 
-  if (solBalance < 0.01) {
-    log.error("Wallet SOL balance too low for gas fees. Need at least 0.01 SOL.");
-    process.exit(1);
+    if (solBalance < 0.01) {
+      log.error("Wallet SOL balance too low for gas fees. Need at least 0.01 SOL.");
+      process.exit(1);
+    }
   }
 
   const scanner = new Scanner(config);
   const analyzer = new Analyzer(config);
-  const executor = new Executor(config);
   const riskManager = new RiskManager(config);
 
-  await executor.initialize();
+  let executor: Executor | null = null;
+  if (!config.dryRun) {
+    executor = new Executor(config);
+    await executor.initialize();
+  }
 
   const stats: BotStats = {
     startedAt: Date.now(),
@@ -75,10 +84,21 @@ async function main() {
     for (const opp of opportunities) {
       if (!riskManager.shouldExecute(opp)) continue;
 
+      if (config.dryRun) {
+        log.info(
+          `[DRY-RUN] Would liquidate ${opp.position.id} — ` +
+          `debt: $${opp.debtToRepay.valueUsd.toFixed(2)}, ` +
+          `collateral: $${opp.collateralToReceive.valueUsd.toFixed(2)}, ` +
+          `est. profit: $${opp.netProfitUsd.toFixed(2)}`
+        );
+        stats.liquidationsAttempted++;
+        continue;
+      }
+
       riskManager.markAttempted(opp.position.id);
       stats.liquidationsAttempted++;
 
-      const result = await executor.execute(opp);
+      const result = await executor!.execute(opp);
 
       if (result.status === TxStatus.CONFIRMED && result.actualProfitUsd) {
         stats.liquidationsSuccessful++;

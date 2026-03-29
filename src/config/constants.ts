@@ -15,7 +15,7 @@ export const PROTOCOL_CONFIGS: Record<Protocol, ProtocolConfig> = {
   },
   [Protocol.MARGINFI]: {
     name: Protocol.MARGINFI,
-    programId: new PublicKey("MFv2hWf31Z9kbCa1snEPYctwafyhdJnFcGG2FbvLJVx"),
+    programId: new PublicKey("MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA"),
     liquidationBonusBps: 500,
     minHealthFactor: new BigNumber(1),
   },

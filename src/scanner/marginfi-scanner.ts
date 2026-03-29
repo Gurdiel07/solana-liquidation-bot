@@ -1,5 +1,6 @@
 import { Connection, PublicKey, GetProgramAccountsFilter } from "@solana/web3.js";
 import BigNumber from "bignumber.js";
+import { createHash } from "crypto";
 import { Position, Protocol, AssetAmount } from "../types";
 import { PROTOCOL_CONFIGS, TOKEN_MINTS, TOKEN_DECIMALS } from "../config/constants";
 import { IProtocolScanner } from "./protocol-scanner";
@@ -8,21 +9,12 @@ import { getTokenPriceUsd } from "../utils/price-feed";
 
 const log = createModuleLogger("MARGINFI");
 
-/**
- * MarginFi account layout offsets.
- * MarginFi v2 uses "marginfi accounts" that store lending/borrowing state.
- * The account data layout is defined by the program's IDL.
- *
- * NOTE: These offsets may change with protocol upgrades.
- * Verify against the latest MarginFi IDL at:
- * https://github.com/mrgnlabs/marginfi-v2
- */
-const MARGINFI_ACCOUNT_SIZE = 3272;
+const MARGINFI_ACCOUNT_DISCRIMINATOR = createHash("sha256")
+  .update("account:MarginfiAccount")
+  .digest()
+  .subarray(0, 8);
 
-// Discriminator for MarginFi lending accounts
-const MARGINFI_ACCOUNT_DISCRIMINATOR = Buffer.from([
-  67, 178, 130, 109, 126, 114, 28, 42,
-]);
+const MARGINFI_ACCOUNT_SIZE = 2312;
 
 interface BankInfo {
   mint: PublicKey;
@@ -44,7 +36,6 @@ export class MarginFiScanner implements IProtocolScanner {
     const start = Date.now();
 
     const filters: GetProgramAccountsFilter[] = [
-      { dataSize: MARGINFI_ACCOUNT_SIZE },
       {
         memcmp: {
           offset: 0,
@@ -105,12 +96,12 @@ export class MarginFiScanner implements IProtocolScanner {
     maxHealthFactor: number
   ): Promise<Position[]> {
     const MAX_ACCOUNTS_TO_PROCESS = 500;
+    const BATCH_SIZE = 100;
 
-    log.info("Fetching raw MarginFi accounts for liquidation scan...");
+    log.info("Fetching MarginFi account keys...");
     const start = Date.now();
 
     const filters: GetProgramAccountsFilter[] = [
-      { dataSize: MARGINFI_ACCOUNT_SIZE },
       {
         memcmp: {
           offset: 0,
@@ -120,37 +111,55 @@ export class MarginFiScanner implements IProtocolScanner {
       },
     ];
 
-    let accounts: Awaited<ReturnType<Connection["getProgramAccounts"]>>;
+    // Phase 1: fetch pubkeys only (zero-length data slice) to avoid string-length crash
+    let pubkeys: PublicKey[];
     try {
-      accounts = await connection.getProgramAccounts(this.programId, {
+      const stubs = await connection.getProgramAccounts(this.programId, {
         filters,
-        dataSlice: { offset: 0, length: MARGINFI_ACCOUNT_SIZE },
+        dataSlice: { offset: 0, length: 0 },
       });
+      pubkeys = stubs.map((s) => s.pubkey);
     } catch (err) {
-      log.error(`Failed to fetch MarginFi accounts: ${err}`);
+      log.error(`Failed to fetch MarginFi account keys: ${err}`);
       return [];
     }
 
     log.info(
-      `MarginFi fetch took ${Date.now() - start}ms — ${accounts.length} accounts total`
+      `Key fetch took ${Date.now() - start}ms — ${pubkeys.length} accounts total`
     );
 
-    if (accounts.length > MAX_ACCOUNTS_TO_PROCESS) {
+    if (pubkeys.length > MAX_ACCOUNTS_TO_PROCESS) {
       log.warn(
-        `Too many accounts (${accounts.length}). Processing first ${MAX_ACCOUNTS_TO_PROCESS}, skipping ${accounts.length - MAX_ACCOUNTS_TO_PROCESS}.`
+        `Too many accounts (${pubkeys.length}). Processing first ${MAX_ACCOUNTS_TO_PROCESS}, skipping ${pubkeys.length - MAX_ACCOUNTS_TO_PROCESS}.`
       );
-      accounts = accounts.slice(0, MAX_ACCOUNTS_TO_PROCESS);
+      pubkeys = pubkeys.slice(0, MAX_ACCOUNTS_TO_PROCESS);
     }
 
+    // Phase 2: batch-fetch full account data via getMultipleAccountsInfo
     const positions: Position[] = [];
-    for (const { pubkey, account } of accounts) {
+    for (let i = 0; i < pubkeys.length; i += BATCH_SIZE) {
+      const batch = pubkeys.slice(i, i + BATCH_SIZE);
+      let infos;
       try {
-        const position = this.parseMarginFiAccount(pubkey, account.data);
-        if (position) positions.push(position);
-      } catch {
-        // Skip malformed accounts
+        infos = await connection.getMultipleAccountsInfo(batch);
+      } catch (err) {
+        log.error(`Failed to fetch account batch at offset ${i}: ${err}`);
+        continue;
+      }
+
+      for (let j = 0; j < batch.length; j++) {
+        const info = infos[j];
+        if (!info) continue;
+        try {
+          const position = this.parseMarginFiAccount(batch[j], info.data);
+          if (position) positions.push(position);
+        } catch {
+          // Skip malformed accounts
+        }
       }
     }
+
+    log.info(`Parsed ${positions.length} positions with debt from ${pubkeys.length} accounts`);
 
     const bankKeys = new Set<string>();
     for (const pos of positions) {

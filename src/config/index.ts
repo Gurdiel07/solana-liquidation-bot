@@ -18,6 +18,7 @@ function requireEnv(key: string): string {
 
 export function loadConfig(): BotConfig {
   const useDevnet = process.env.USE_DEVNET === "true";
+  const dryRun = process.env.DRY_RUN === "true";
 
   const defaultRpc = useDevnet
     ? "https://api.devnet.solana.com"
@@ -27,14 +28,19 @@ export function loadConfig(): BotConfig {
     ? "wss://api.devnet.solana.com"
     : "wss://api.mainnet-beta.solana.com";
 
+  const walletPrivateKey = dryRun
+    ? process.env.BOT_WALLET_PRIVATE_KEY || ""
+    : requireEnv("BOT_WALLET_PRIVATE_KEY");
+
   return {
     rpcUrl: process.env.HELIUS_RPC_URL || process.env.SOLANA_RPC_URL || defaultRpc,
     wsUrl: process.env.HELIUS_WS_URL || process.env.SOLANA_WS_URL || defaultWs,
-    walletPrivateKey: requireEnv("BOT_WALLET_PRIVATE_KEY"),
+    walletPrivateKey,
     minProfitUsd: parseFloat(process.env.MIN_PROFIT_USD || String(DEFAULT_MIN_PROFIT_USD)),
     maxGasLamports: parseInt(process.env.MAX_GAS_LAMPORTS || String(DEFAULT_MAX_GAS_LAMPORTS)),
     scanIntervalMs: parseInt(process.env.SCAN_INTERVAL_MS || String(DEFAULT_SCAN_INTERVAL_MS)),
     useDevnet,
+    dryRun,
     telegramBotToken: process.env.TELEGRAM_BOT_TOKEN,
     telegramChatId: process.env.TELEGRAM_CHAT_ID,
     jitoBlockEngineUrl: process.env.JITO_BLOCK_ENGINE_URL,

@@ -99,6 +99,7 @@ export interface BotConfig {
   maxGasLamports: number;
   scanIntervalMs: number;
   useDevnet: boolean;
+  dryRun: boolean;
   telegramBotToken?: string;
   telegramChatId?: string;
   jitoBlockEngineUrl?: string;
