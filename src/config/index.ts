@@ -1,0 +1,45 @@
+import dotenv from "dotenv";
+import { BotConfig } from "../types";
+import {
+  DEFAULT_MAX_GAS_LAMPORTS,
+  DEFAULT_MIN_PROFIT_USD,
+  DEFAULT_SCAN_INTERVAL_MS,
+} from "./constants";
+
+dotenv.config();
+
+function requireEnv(key: string): string {
+  const value = process.env[key];
+  if (!value) {
+    throw new Error(`Missing required environment variable: ${key}`);
+  }
+  return value;
+}
+
+export function loadConfig(): BotConfig {
+  const useDevnet = process.env.USE_DEVNET === "true";
+
+  const defaultRpc = useDevnet
+    ? "https://api.devnet.solana.com"
+    : "https://api.mainnet-beta.solana.com";
+
+  const defaultWs = useDevnet
+    ? "wss://api.devnet.solana.com"
+    : "wss://api.mainnet-beta.solana.com";
+
+  return {
+    rpcUrl: process.env.HELIUS_RPC_URL || process.env.SOLANA_RPC_URL || defaultRpc,
+    wsUrl: process.env.HELIUS_WS_URL || process.env.SOLANA_WS_URL || defaultWs,
+    walletPrivateKey: requireEnv("BOT_WALLET_PRIVATE_KEY"),
+    minProfitUsd: parseFloat(process.env.MIN_PROFIT_USD || String(DEFAULT_MIN_PROFIT_USD)),
+    maxGasLamports: parseInt(process.env.MAX_GAS_LAMPORTS || String(DEFAULT_MAX_GAS_LAMPORTS)),
+    scanIntervalMs: parseInt(process.env.SCAN_INTERVAL_MS || String(DEFAULT_SCAN_INTERVAL_MS)),
+    useDevnet,
+    telegramBotToken: process.env.TELEGRAM_BOT_TOKEN,
+    telegramChatId: process.env.TELEGRAM_CHAT_ID,
+    jitoBlockEngineUrl: process.env.JITO_BLOCK_ENGINE_URL,
+    jitoTipLamports: process.env.JITO_TIP_LAMPORTS
+      ? parseInt(process.env.JITO_TIP_LAMPORTS)
+      : undefined,
+  };
+}

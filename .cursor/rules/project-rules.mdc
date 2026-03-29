@@ -1,0 +1,48 @@
+---
+description: Core rules for the Solana DeFi Liquidation Bot project
+globs: ["**/*.ts"]
+---
+
+# Solana Liquidation Bot - Project Rules
+
+## Architecture
+
+This is a **Solana DeFi liquidation bot** written in TypeScript. It monitors lending protocols (MarginFi, Solend, Kamino) for undercollateralized positions and executes liquidations for profit.
+
+### Module Structure
+- `src/scanner/` - Monitors on-chain positions via RPC. One file per protocol.
+- `src/analyzer/` - Calculates health factors, estimates profit, prioritizes opportunities.
+- `src/executor/` - Builds and sends liquidation transactions.
+- `src/risk/` - Risk management guards (min profit, cooldowns, concurrency limits).
+- `src/config/` - Configuration loading, protocol constants, token definitions.
+- `src/utils/` - Logger, RPC connection, Telegram notifications.
+- `src/types/` - All TypeScript interfaces and enums.
+
+### Key Design Decisions
+- **BigNumber.js** for all financial math (never use native JS numbers for amounts).
+- Each protocol scanner implements `IProtocolScanner` interface.
+- All transactions must be atomic (fail completely or succeed completely).
+- The bot runs a continuous scan loop with configurable interval.
+
+## Coding Standards
+
+- Use `createModuleLogger("MODULE_NAME")` for all logging.
+- All amounts in USD use BigNumber. All on-chain amounts use BigNumber.
+- Error handling: never crash the main loop. Catch and log per-position errors.
+- Protocol-specific logic stays in its own file (e.g., `marginfi-scanner.ts`).
+- Config comes from `.env` via `loadConfig()`. Never hardcode secrets.
+
+## Solana-Specific Rules
+
+- Use `@solana/web3.js` for all RPC interactions.
+- Use `@coral-xyz/anchor` for deserializing program accounts when IDL is available.
+- Always set compute budget instructions for priority fee control.
+- Account data parsing: verify buffer lengths before reading. Skip malformed accounts.
+- Commitment level: use "confirmed" for reads, "confirmed" for tx submission.
+
+## What NOT To Do
+
+- Do NOT use floating point for financial calculations.
+- Do NOT hardcode wallet private keys anywhere.
+- Do NOT send transactions on mainnet without risk manager approval.
+- Do NOT ignore RPC rate limits (add backoff/retry logic).

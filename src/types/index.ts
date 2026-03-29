@@ -1,0 +1,106 @@
+import { PublicKey } from "@solana/web3.js";
+import BigNumber from "bignumber.js";
+
+// ─── Protocols ───
+
+export enum Protocol {
+  SOLEND = "solend",
+  MARGINFI = "marginfi",
+  KAMINO = "kamino",
+}
+
+export interface ProtocolConfig {
+  name: Protocol;
+  programId: PublicKey;
+  liquidationBonusBps: number; // basis points (100 = 1%)
+  minHealthFactor: BigNumber;
+}
+
+// ─── Positions ───
+
+export interface Position {
+  id: string;
+  protocol: Protocol;
+  owner: PublicKey;
+  accountAddress: PublicKey;
+
+  collateral: AssetAmount[];
+  debt: AssetAmount[];
+
+  healthFactor: BigNumber;
+  totalCollateralUsd: BigNumber;
+  totalDebtUsd: BigNumber;
+
+  lastUpdated: number;
+}
+
+export interface AssetAmount {
+  mint: PublicKey;
+  symbol: string;
+  amount: BigNumber;
+  decimals: number;
+  priceUsd: BigNumber;
+  valueUsd: BigNumber;
+}
+
+// ─── Liquidation Opportunities ───
+
+export interface LiquidationOpportunity {
+  position: Position;
+  debtToRepay: AssetAmount;
+  collateralToReceive: AssetAmount;
+  estimatedProfitUsd: BigNumber;
+  estimatedGasCost: BigNumber;
+  netProfitUsd: BigNumber;
+  liquidationBonusPct: number;
+  priority: number; // higher = more urgent
+  timestamp: number;
+}
+
+// ─── Transaction Results ───
+
+export enum TxStatus {
+  PENDING = "pending",
+  SUBMITTED = "submitted",
+  CONFIRMED = "confirmed",
+  FAILED = "failed",
+}
+
+export interface LiquidationResult {
+  opportunity: LiquidationOpportunity;
+  txSignature: string | null;
+  status: TxStatus;
+  actualProfitUsd: BigNumber | null;
+  gasUsed: number;
+  error: string | null;
+  executedAt: number;
+}
+
+// ─── Bot State ───
+
+export interface BotStats {
+  startedAt: number;
+  totalScans: number;
+  positionsMonitored: number;
+  opportunitiesFound: number;
+  liquidationsAttempted: number;
+  liquidationsSuccessful: number;
+  totalProfitUsd: BigNumber;
+  totalGasSpentUsd: BigNumber;
+}
+
+// ─── Config ───
+
+export interface BotConfig {
+  rpcUrl: string;
+  wsUrl: string;
+  walletPrivateKey: string;
+  minProfitUsd: number;
+  maxGasLamports: number;
+  scanIntervalMs: number;
+  useDevnet: boolean;
+  telegramBotToken?: string;
+  telegramChatId?: string;
+  jitoBlockEngineUrl?: string;
+  jitoTipLamports?: number;
+}
