@@ -61,9 +61,7 @@ export function loadConfig(): BotConfig {
     telegramBotToken: process.env.TELEGRAM_BOT_TOKEN,
     telegramChatId: process.env.TELEGRAM_CHAT_ID,
     jitoBlockEngineUrl: process.env.JITO_BLOCK_ENGINE_URL,
-    jitoTipLamports: process.env.JITO_TIP_LAMPORTS
-      ? parseInt(process.env.JITO_TIP_LAMPORTS)
-      : undefined,
+    jitoTipLamports: parseInt(process.env.JITO_TIP_LAMPORTS || "10000"),
 
     maxSingleLiquidationUsd: parseFloat(
       process.env.MAX_SINGLE_LIQUIDATION_USD || String(DEFAULT_MAX_SINGLE_LIQUIDATION_USD)

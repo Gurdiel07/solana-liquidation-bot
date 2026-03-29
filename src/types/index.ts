@@ -86,6 +86,7 @@ export interface LiquidationResult {
   simulationLogs?: string[];
   simulationUnitsConsumed?: number;
   useFlashLoan?: boolean;
+  bundleId?: string;
 }
 
 // ─── Bot State ───
@@ -115,7 +116,7 @@ export interface BotConfig {
   telegramBotToken?: string;
   telegramChatId?: string;
   jitoBlockEngineUrl?: string;
-  jitoTipLamports?: number;
+  jitoTipLamports: number;
 
   // Safe-start guards (only enforced when mode=live)
   maxSingleLiquidationUsd: number;

@@ -6,6 +6,7 @@ import {
   sendAndConfirmTransaction,
   ComputeBudgetProgram,
 } from "@solana/web3.js";
+import bs58 from "bs58";
 import {
   LiquidationOpportunity,
   LiquidationResult,
@@ -17,6 +18,7 @@ import BigNumber from "bignumber.js";
 import { getConnection, getWallet } from "../utils/rpc";
 import { createModuleLogger } from "../utils/logger";
 import { MarginFiLiquidator } from "./marginfi-liquidator";
+import { JitoSender } from "./jito-sender";
 
 export { MarginFiLiquidator } from "./marginfi-liquidator";
 
@@ -27,12 +29,21 @@ export class Executor {
   private wallet: Keypair;
   private config: BotConfig;
   private marginfiLiquidator: MarginFiLiquidator;
+  private jitoSender: JitoSender | null = null;
 
   constructor(config: BotConfig) {
     this.config = config;
     this.connection = getConnection(config);
     this.wallet = getWallet(config);
     this.marginfiLiquidator = new MarginFiLiquidator(config);
+
+    if (config.mode === "live") {
+      this.jitoSender = new JitoSender(
+        this.connection,
+        this.wallet,
+        config.jitoBlockEngineUrl
+      );
+    }
   }
 
   /**
@@ -196,7 +207,66 @@ export class Executor {
     tx: Transaction,
     opportunity: LiquidationOpportunity
   ): Promise<LiquidationResult> {
-    log.info("[LIVE] Sending transaction...");
+    if (this.jitoSender) {
+      return this.sendViaJito(tx, opportunity);
+    }
+    return this.sendViaMempool(tx, opportunity);
+  }
+
+  private async sendViaJito(
+    tx: Transaction,
+    opportunity: LiquidationOpportunity
+  ): Promise<LiquidationResult> {
+    const tipLamports = this.config.jitoTipLamports;
+    log.info(
+      `[JITO] Sending bundle | tip: ${tipLamports} lamports (${(tipLamports / 1e9).toFixed(6)} SOL)`
+    );
+
+    tx.sign(this.wallet);
+
+    const bundleId = await this.jitoSender!.sendBundle(tx, tipLamports);
+    log.info(`[JITO] Bundle sent: ${bundleId}`);
+
+    const status = await this.jitoSender!.waitForConfirmation(bundleId);
+
+    const txSig = tx.signatures[0]?.signature
+      ? bs58.encode(tx.signatures[0].signature)
+      : null;
+
+    if (status.status === "Landed") {
+      log.info(
+        `[JITO] Bundle landed (slot ${status.landedSlot ?? "?"}): ${txSig ?? bundleId}`
+      );
+      return {
+        opportunity,
+        txSignature: txSig,
+        bundleId,
+        status: TxStatus.CONFIRMED,
+        actualProfitUsd: opportunity.netProfitUsd,
+        gasUsed: this.config.maxGasLamports + tipLamports,
+        error: null,
+        executedAt: Date.now(),
+      };
+    }
+
+    log.warn(`[JITO] Bundle ${status.status}: ${bundleId}`);
+    return {
+      opportunity,
+      txSignature: null,
+      bundleId,
+      status: TxStatus.FAILED,
+      actualProfitUsd: null,
+      gasUsed: 0,
+      error: `Jito bundle ${status.status}: ${bundleId}`,
+      executedAt: Date.now(),
+    };
+  }
+
+  private async sendViaMempool(
+    tx: Transaction,
+    opportunity: LiquidationOpportunity
+  ): Promise<LiquidationResult> {
+    log.info("[LIVE] Sending transaction via mempool...");
     const signature = await sendAndConfirmTransaction(
       this.connection,
       tx,
