@@ -21,7 +21,7 @@ export const PROTOCOL_CONFIGS: Record<Protocol, ProtocolConfig> = {
   },
   [Protocol.KAMINO]: {
     name: Protocol.KAMINO,
-    programId: new PublicKey("KLend2g3cP87ber6GYbSeMhTJnZELJUsuwx5xYDP5ac"),
+    programId: new PublicKey("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"),
     liquidationBonusBps: 500,
     minHealthFactor: new BigNumber(1),
   },

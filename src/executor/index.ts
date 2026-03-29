@@ -83,7 +83,22 @@ export class Executor {
       }
 
       if (instructions.length === 0) {
-        return this.failResult(opportunity, "No instructions built (protocol not yet implemented)");
+        const proto = position.protocol;
+        if (this.config.mode === "simulate") {
+          log.info(
+            `[SIMULATE] ${proto} opportunity detected — liquidation TX builder not yet implemented`
+          );
+          return {
+            opportunity,
+            txSignature: null,
+            status: TxStatus.SIMULATED,
+            actualProfitUsd: null,
+            gasUsed: 0,
+            error: `${proto} liquidation TX builder not yet implemented`,
+            executedAt: Date.now(),
+          };
+        }
+        return this.failResult(opportunity, `No instructions built (${proto} not yet implemented)`);
       }
 
       const tx = this.buildTransaction(instructions, cuLimit);

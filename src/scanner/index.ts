@@ -2,6 +2,8 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { Position, BotConfig, Protocol } from "../types";
 import { IProtocolScanner } from "./protocol-scanner";
 import { MarginFiScanner } from "./marginfi-scanner";
+import { SolendScanner } from "./solend-scanner";
+import { KaminoScanner } from "./kamino-scanner";
 import { Watchlist } from "./watchlist";
 import { getConnection } from "../utils/rpc";
 import { createModuleLogger } from "../utils/logger";
@@ -25,7 +27,8 @@ export class Scanner {
 
     this.mfiScanner = new MarginFiScanner();
     this.scanners.push(this.mfiScanner);
-    // TODO: Add SolendScanner and KaminoScanner
+    this.scanners.push(new SolendScanner());
+    this.scanners.push(new KaminoScanner());
     initPriceFeed();
     log.info(
       `Scanner initialized with ${this.scanners.length} protocol(s): ${this.scanners.map((s) => s.protocol).join(", ")}`
