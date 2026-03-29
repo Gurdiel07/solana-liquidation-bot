@@ -126,6 +126,11 @@ export const PRICE_CACHE_TTL_MS = 10_000;
 export const DEFAULT_SCAN_INTERVAL_MS = 2000;
 export const DEFAULT_MIN_PROFIT_USD = 0.5;
 export const DEFAULT_MAX_GAS_LAMPORTS = 50_000;
+
+// Safe-start defaults — conservative limits for first live runs
+export const DEFAULT_MAX_SINGLE_LIQUIDATION_USD = 50;
+export const DEFAULT_MIN_COVERAGE_RATIO = 0.8;
+export const DEFAULT_MAX_DAILY_LOSS_USD = 5;
 export const HEALTH_FACTOR_ALERT_THRESHOLD = new BigNumber(1.05);
 export const HEALTH_FACTOR_LIQUIDATABLE = new BigNumber(1.0);
 export const MAX_RETRIES = 3;

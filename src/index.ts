@@ -3,13 +3,115 @@ import { Scanner } from "./scanner";
 import { Analyzer } from "./analyzer";
 import { Executor } from "./executor";
 import { RiskManager } from "./risk";
-import { BotStats, TxStatus } from "./types";
+import { BotConfig, BotStats, LiquidationOpportunity, TxStatus } from "./types";
 import BigNumber from "bignumber.js";
 import { checkRpcHealth, getSOLBalance } from "./utils/rpc";
-import { notifyBotStarted, notifyLiquidationSuccess, notifyLiquidationFailed } from "./utils/notifications";
+import {
+  notifyBotStarted,
+  notifyLiquidationSuccess,
+  notifyLiquidationFailed,
+  sendTelegramMessage,
+} from "./utils/notifications";
 import { createModuleLogger } from "./utils/logger";
 
 const log = createModuleLogger("MAIN");
+
+// ─── Safe-start guard state ───
+
+interface SafeStartState {
+  dailyGasLossUsd: BigNumber;
+  dailyResetAt: number;
+  paused: boolean;
+}
+
+function newSafeStartState(): SafeStartState {
+  return {
+    dailyGasLossUsd: new BigNumber(0),
+    dailyResetAt: nextMidnightUtc(),
+    paused: false,
+  };
+}
+
+function nextMidnightUtc(): number {
+  const now = new Date();
+  const tomorrow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+  return tomorrow.getTime();
+}
+
+function checkDailyReset(state: SafeStartState): void {
+  if (Date.now() >= state.dailyResetAt) {
+    state.dailyGasLossUsd = new BigNumber(0);
+    state.dailyResetAt = nextMidnightUtc();
+    state.paused = false;
+    log.info("[SAFE] Daily loss counter reset");
+  }
+}
+
+function passesSafeStartGuards(
+  config: BotConfig,
+  opp: LiquidationOpportunity,
+  state: SafeStartState
+): { ok: boolean; reason?: string } {
+  if (config.dryRun) return { ok: true };
+
+  checkDailyReset(state);
+
+  if (state.paused) {
+    return { ok: false, reason: "Bot paused — daily loss limit reached" };
+  }
+
+  if (opp.debtToRepay.valueUsd.gt(config.maxSingleLiquidationUsd)) {
+    return {
+      ok: false,
+      reason: `Debt $${opp.debtToRepay.valueUsd.toFixed(2)} exceeds MAX_SINGLE_LIQUIDATION_USD ($${config.maxSingleLiquidationUsd})`,
+    };
+  }
+
+  if (opp.collateralCoverageRatio.lt(config.minCoverageRatio)) {
+    return {
+      ok: false,
+      reason: `Coverage ${opp.collateralCoverageRatio.toFixed(3)} below MIN_COVERAGE_RATIO (${config.minCoverageRatio})`,
+    };
+  }
+
+  return { ok: true };
+}
+
+async function recordFailedGas(
+  config: BotConfig,
+  state: SafeStartState,
+  gasLamports: number
+): Promise<void> {
+  // ~$0.00015 per lamport at SOL ~$150 — conservative estimate
+  const SOL_PRICE_ESTIMATE = 150;
+  const gasUsd = new BigNumber(gasLamports).div(1e9).times(SOL_PRICE_ESTIMATE);
+  state.dailyGasLossUsd = state.dailyGasLossUsd.plus(gasUsd);
+
+  if (state.dailyGasLossUsd.gte(config.maxDailyLossUsd)) {
+    state.paused = true;
+    const msg =
+      `🛑 *BOT PAUSED* — Daily gas loss $${state.dailyGasLossUsd.toFixed(2)} ` +
+      `exceeded MAX_DAILY_LOSS_USD ($${config.maxDailyLossUsd}). ` +
+      `Will resume at next UTC midnight.`;
+    log.error(msg.replace(/[*]/g, ""));
+    await sendTelegramMessage(config, msg);
+  }
+}
+
+function logSafeStartLimits(config: BotConfig): void {
+  if (config.dryRun) return;
+
+  log.info("─── Safe-start guards (LIVE MODE) ───");
+  log.info(`  MAX_SINGLE_LIQUIDATION_USD: $${config.maxSingleLiquidationUsd}`);
+  log.info(`  MIN_COVERAGE_RATIO:         ${config.minCoverageRatio}`);
+  log.info(`  MAX_DAILY_LOSS_USD:         $${config.maxDailyLossUsd}`);
+  if (config.liquidatorMarginfiAccount) {
+    log.info(`  LIQUIDATOR_MARGINFI_ACCOUNT: ${config.liquidatorMarginfiAccount.slice(0, 12)}...`);
+  }
+  log.info("─────────────────────────────────────");
+}
+
+// ─── Main ───
 
 async function main() {
   log.info("=== SOLANA LIQUIDATION BOT ===");
@@ -19,6 +121,8 @@ async function main() {
 
   if (config.dryRun) {
     log.info("*** DRY-RUN MODE — no transactions will be sent ***");
+  } else {
+    logSafeStartLimits(config);
   }
 
   // Preflight checks
@@ -41,6 +145,7 @@ async function main() {
   const scanner = new Scanner(config);
   const analyzer = new Analyzer(config);
   const riskManager = new RiskManager(config);
+  const safeState = newSafeStartState();
 
   let executor: Executor | null = null;
   if (!config.dryRun) {
@@ -68,7 +173,8 @@ async function main() {
       `[STATS] Uptime: ${uptime}m | Scans: ${stats.totalScans} | ` +
       `Opportunities: ${stats.opportunitiesFound} | ` +
       `Liquidations: ${stats.liquidationsSuccessful}/${stats.liquidationsAttempted} | ` +
-      `Profit: $${stats.totalProfitUsd.toFixed(2)}`
+      `Profit: $${stats.totalProfitUsd.toFixed(2)}` +
+      (!config.dryRun ? ` | DailyLoss: $${safeState.dailyGasLossUsd.toFixed(2)}` : "")
     );
     riskManager.cleanup();
   }, 60_000);
@@ -83,6 +189,13 @@ async function main() {
 
     for (const opp of opportunities) {
       if (!riskManager.shouldExecute(opp)) continue;
+
+      // Safe-start guards (live mode only)
+      const guard = passesSafeStartGuards(config, opp, safeState);
+      if (!guard.ok) {
+        log.info(`[SAFE] Skipped ${opp.position.id}: ${guard.reason}`);
+        continue;
+      }
 
       if (config.dryRun) {
         log.info(
@@ -107,6 +220,10 @@ async function main() {
         stats.totalProfitUsd = stats.totalProfitUsd.plus(result.actualProfitUsd);
         await notifyLiquidationSuccess(config, result);
       } else {
+        stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(
+          new BigNumber(result.gasUsed).div(1e9).times(150)
+        );
+        await recordFailedGas(config, safeState, result.gasUsed || config.maxGasLamports);
         await notifyLiquidationFailed(config, result);
       }
 

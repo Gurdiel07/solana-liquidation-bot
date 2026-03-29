@@ -106,4 +106,10 @@ export interface BotConfig {
   telegramChatId?: string;
   jitoBlockEngineUrl?: string;
   jitoTipLamports?: number;
+
+  // Safe-start guards (only enforced when dryRun=false)
+  maxSingleLiquidationUsd: number;
+  minCoverageRatio: number;
+  maxDailyLossUsd: number;
+  liquidatorMarginfiAccount?: string;
 }

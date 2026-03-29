@@ -4,6 +4,9 @@ import {
   DEFAULT_MAX_GAS_LAMPORTS,
   DEFAULT_MIN_PROFIT_USD,
   DEFAULT_SCAN_INTERVAL_MS,
+  DEFAULT_MAX_SINGLE_LIQUIDATION_USD,
+  DEFAULT_MIN_COVERAGE_RATIO,
+  DEFAULT_MAX_DAILY_LOSS_USD,
 } from "./constants";
 
 dotenv.config();
@@ -47,5 +50,16 @@ export function loadConfig(): BotConfig {
     jitoTipLamports: process.env.JITO_TIP_LAMPORTS
       ? parseInt(process.env.JITO_TIP_LAMPORTS)
       : undefined,
+
+    maxSingleLiquidationUsd: parseFloat(
+      process.env.MAX_SINGLE_LIQUIDATION_USD || String(DEFAULT_MAX_SINGLE_LIQUIDATION_USD)
+    ),
+    minCoverageRatio: parseFloat(
+      process.env.MIN_COVERAGE_RATIO || String(DEFAULT_MIN_COVERAGE_RATIO)
+    ),
+    maxDailyLossUsd: parseFloat(
+      process.env.MAX_DAILY_LOSS_USD || String(DEFAULT_MAX_DAILY_LOSS_USD)
+    ),
+    liquidatorMarginfiAccount: process.env.LIQUIDATOR_MARGINFI_ACCOUNT || undefined,
   };
 }

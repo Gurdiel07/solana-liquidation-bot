@@ -41,6 +41,66 @@ SOL, USDC, USDT, BONK, JTO, mSOL, bSOL, JitoSOL
 - **Ejemplo**: Pagas $100 de deuda USDC → Recibes $105 en SOL → Vendes → $5 ganancia
 - **Flash loans**: Pedir prestado $100 en la misma transacción, sin capital propio
 
+## Tu Primera Liquidación en Mainnet
+
+### Paso 1: Crear wallet y enviar SOL para gas
+
+```bash
+npm run setup
+```
+
+Si no hay un `BOT_WALLET_PRIVATE_KEY` en `.env`, el script genera un keypair nuevo y lo guarda automáticamente. Copia la dirección que aparece en pantalla y envía **0.1 SOL** desde tu wallet personal (necesario para gas + rent de la MarginFi account).
+
+### Paso 2: Crear la MarginFi lending account
+
+Una vez que la wallet tenga saldo, vuelve a correr:
+
+```bash
+npm run setup
+```
+
+El script:
+- Detecta el saldo de SOL
+- Busca si ya existe un MarginFi account para este wallet
+- Si no existe, crea uno con `marginfi_account_initialize`
+- Guarda la dirección en `.env` como `LIQUIDATOR_MARGINFI_ACCOUNT`
+
+### Paso 3: Correr con DRY_RUN=false y safe limits
+
+Edita `.env`:
+
+```env
+DRY_RUN=false
+MAX_SINGLE_LIQUIDATION_USD=50     # No liquidar posiciones con deuda > $50
+MIN_COVERAGE_RATIO=0.8            # Solo liquidar si coverage > 0.8
+MAX_DAILY_LOSS_USD=5              # Pausar si el gas perdido en fails supera $5/día
+```
+
+Luego:
+
+```bash
+npm run dev
+```
+
+El bot logea los safe limits al arrancar y aplica estas guards a cada oportunidad antes de ejecutar.
+
+### Paso 4: Monitorear
+
+- **Logs en consola**: El bot imprime stats cada 60 segundos
+- **Archivo**: `bot.log` tiene el historial completo
+- **Telegram**: Si configuraste `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID`, recibes alertas de cada liquidación (éxito/fallo) y si el bot se pausa por exceder `MAX_DAILY_LOSS_USD`
+
+### Qué pasa si algo sale mal
+
+| Situación | Comportamiento |
+|-----------|---------------|
+| Liquidación falla | Se logea el error, se notifica por Telegram, se suma el gas al contador diario |
+| Gas diario > MAX_DAILY_LOSS_USD | Bot se pausa automáticamente. Se resume a medianoche UTC |
+| Deuda > MAX_SINGLE_LIQUIDATION_USD | Oportunidad se skipea con log `[SAFE]` |
+| Coverage < MIN_COVERAGE_RATIO | Oportunidad se skipea (pricing incierto) |
+
+---
+
 ## Próximos Pasos
 
 1. [ ] Implementar conversión shares→assets para MarginFi (necesita fetch de bank accounts)
