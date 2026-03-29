@@ -41,6 +41,7 @@ export class MarginFiScanner implements IProtocolScanner {
 
   async fetchAllPositions(connection: Connection): Promise<Position[]> {
     log.info("Fetching MarginFi accounts...");
+    const start = Date.now();
 
     const filters: GetProgramAccountsFilter[] = [
       { dataSize: MARGINFI_ACCOUNT_SIZE },
@@ -59,7 +60,9 @@ export class MarginFiScanner implements IProtocolScanner {
         dataSlice: { offset: 0, length: MARGINFI_ACCOUNT_SIZE },
       });
 
-      log.info(`Found ${accounts.length} MarginFi accounts`);
+      log.info(
+        `MarginFi fetch took ${Date.now() - start}ms — ${accounts.length} accounts`
+      );
 
       const positions: Position[] = [];
 
@@ -101,10 +104,75 @@ export class MarginFiScanner implements IProtocolScanner {
     connection: Connection,
     maxHealthFactor: number
   ): Promise<Position[]> {
-    const allPositions = await this.fetchAllPositions(connection);
-    const threshold = new BigNumber(maxHealthFactor);
+    const MAX_ACCOUNTS_TO_PROCESS = 500;
 
-    return allPositions.filter((p) => p.healthFactor.lte(threshold));
+    log.info("Fetching raw MarginFi accounts for liquidation scan...");
+    const start = Date.now();
+
+    const filters: GetProgramAccountsFilter[] = [
+      { dataSize: MARGINFI_ACCOUNT_SIZE },
+      {
+        memcmp: {
+          offset: 0,
+          bytes: MARGINFI_ACCOUNT_DISCRIMINATOR.toString("base64"),
+          encoding: "base64",
+        },
+      },
+    ];
+
+    let accounts: Awaited<ReturnType<Connection["getProgramAccounts"]>>;
+    try {
+      accounts = await connection.getProgramAccounts(this.programId, {
+        filters,
+        dataSlice: { offset: 0, length: MARGINFI_ACCOUNT_SIZE },
+      });
+    } catch (err) {
+      log.error(`Failed to fetch MarginFi accounts: ${err}`);
+      return [];
+    }
+
+    log.info(
+      `MarginFi fetch took ${Date.now() - start}ms — ${accounts.length} accounts total`
+    );
+
+    if (accounts.length > MAX_ACCOUNTS_TO_PROCESS) {
+      log.warn(
+        `Too many accounts (${accounts.length}). Processing first ${MAX_ACCOUNTS_TO_PROCESS}, skipping ${accounts.length - MAX_ACCOUNTS_TO_PROCESS}.`
+      );
+      accounts = accounts.slice(0, MAX_ACCOUNTS_TO_PROCESS);
+    }
+
+    const positions: Position[] = [];
+    for (const { pubkey, account } of accounts) {
+      try {
+        const position = this.parseMarginFiAccount(pubkey, account.data);
+        if (position) positions.push(position);
+      } catch {
+        // Skip malformed accounts
+      }
+    }
+
+    const bankKeys = new Set<string>();
+    for (const pos of positions) {
+      for (const a of [...pos.collateral, ...pos.debt]) {
+        bankKeys.add(a.mint.toBase58());
+      }
+    }
+    await this.resolveBankMints(connection, [...bankKeys]);
+
+    for (const pos of positions) {
+      await this.enrichPositionWithPrices(pos);
+    }
+
+    const threshold = new BigNumber(maxHealthFactor);
+    const liquidatable = positions
+      .filter((p) => p.totalDebtUsd.gt(0))
+      .filter((p) => p.healthFactor.lte(threshold));
+
+    log.info(
+      `Found ${liquidatable.length} liquidatable positions (of ${positions.length} parsed) in ${Date.now() - start}ms`
+    );
+    return liquidatable;
   }
 
   /**
