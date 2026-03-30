@@ -18,9 +18,11 @@ import BigNumber from "bignumber.js";
 import { getConnection, getWallet } from "../utils/rpc";
 import { createModuleLogger } from "../utils/logger";
 import { MarginFiLiquidator } from "./marginfi-liquidator";
+import { KaminoLiquidator } from "./kamino-liquidator";
 import { JitoSender } from "./jito-sender";
 
 export { MarginFiLiquidator } from "./marginfi-liquidator";
+export { KaminoLiquidator } from "./kamino-liquidator";
 
 const log = createModuleLogger("EXECUTOR");
 
@@ -29,6 +31,7 @@ export class Executor {
   private wallet: Keypair;
   private config: BotConfig;
   private marginfiLiquidator: MarginFiLiquidator;
+  private kaminoLiquidator: KaminoLiquidator;
   private jitoSender: JitoSender | null = null;
 
   constructor(config: BotConfig) {
@@ -36,6 +39,7 @@ export class Executor {
     this.connection = getConnection(config);
     this.wallet = getWallet(config);
     this.marginfiLiquidator = new MarginFiLiquidator(config);
+    this.kaminoLiquidator = new KaminoLiquidator(config);
 
     if (config.mode === "live") {
       this.jitoSender = new JitoSender(
@@ -51,6 +55,7 @@ export class Executor {
    */
   async initialize(): Promise<void> {
     await this.marginfiLiquidator.initialize();
+    await this.kaminoLiquidator.initialize();
     log.info("Executor initialized");
   }
 
@@ -346,8 +351,10 @@ export class Executor {
       case Protocol.MARGINFI:
         return this.marginfiLiquidator.buildLiquidationInstructions(opportunity);
 
-      case Protocol.SOLEND:
       case Protocol.KAMINO:
+        return this.kaminoLiquidator.buildLiquidationInstructions(opportunity);
+
+      case Protocol.SOLEND:
       default:
         log.warn(
           `Instruction builder for ${opportunity.position.protocol} not yet implemented.`
