@@ -4,7 +4,7 @@ import { Analyzer } from "./analyzer";
 import { Executor } from "./executor";
 import { RiskManager } from "./risk";
 import { WebSocketMonitor } from "./scanner/websocket-monitor";
-import { BotConfig, BotStats, LiquidationOpportunity, Position, TxStatus } from "./types";
+import { BotConfig, BotStats, LiquidationOpportunity, Position, Protocol, TxStatus } from "./types";
 import BigNumber from "bignumber.js";
 import { checkRpcHealth, getSOLBalance, getConnection } from "./utils/rpc";
 import {
@@ -14,6 +14,7 @@ import {
   sendTelegramMessage,
 } from "./utils/notifications";
 import { createModuleLogger } from "./utils/logger";
+import { SOL_PRICE_ESTIMATE_USD, MIN_SOL_BALANCE_WARNING } from "./config/constants";
 
 const log = createModuleLogger("MAIN");
 
@@ -21,6 +22,9 @@ const log = createModuleLogger("MAIN");
 
 interface SafeStartState {
   dailyGasLossUsd: BigNumber;
+  dailyProfitUsd: BigNumber;
+  dailySuccesses: number;
+  dailyFailures: number;
   dailyResetAt: number;
   paused: boolean;
 }
@@ -28,6 +32,9 @@ interface SafeStartState {
 function newSafeStartState(): SafeStartState {
   return {
     dailyGasLossUsd: new BigNumber(0),
+    dailyProfitUsd: new BigNumber(0),
+    dailySuccesses: 0,
+    dailyFailures: 0,
     dailyResetAt: nextMidnightUtc(),
     paused: false,
   };
@@ -42,9 +49,12 @@ function nextMidnightUtc(): number {
 function checkDailyReset(state: SafeStartState): void {
   if (Date.now() >= state.dailyResetAt) {
     state.dailyGasLossUsd = new BigNumber(0);
+    state.dailyProfitUsd = new BigNumber(0);
+    state.dailySuccesses = 0;
+    state.dailyFailures = 0;
     state.dailyResetAt = nextMidnightUtc();
     state.paused = false;
-    log.info("[SAFE] Daily loss counter reset");
+    log.info("[SAFE] Daily counters reset");
   }
 }
 
@@ -83,8 +93,7 @@ async function recordFailedGas(
   state: SafeStartState,
   gasLamports: number
 ): Promise<void> {
-  const SOL_PRICE_ESTIMATE = 150;
-  const gasUsd = new BigNumber(gasLamports).div(1e9).times(SOL_PRICE_ESTIMATE);
+  const gasUsd = new BigNumber(gasLamports).div(1e9).times(SOL_PRICE_ESTIMATE_USD);
   state.dailyGasLossUsd = state.dailyGasLossUsd.plus(gasUsd);
 
   if (state.dailyGasLossUsd.gte(config.maxDailyLossUsd)) {
@@ -136,10 +145,24 @@ async function main() {
 
   if (config.mode === "live") {
     const solBalance = await getSOLBalance(config);
-    log.info(`Wallet SOL balance: ${solBalance.toFixed(4)} SOL`);
+    const balanceUsd = solBalance * SOL_PRICE_ESTIMATE_USD;
+    const costPerTxSol = (config.maxGasLamports + config.jitoTipLamports) / 1e9;
+    const estTxCount = costPerTxSol > 0 ? Math.floor(solBalance / costPerTxSol) : 0;
 
-    if (solBalance < 0.01) {
-      log.error("Wallet SOL balance too low for gas fees. Need at least 0.01 SOL.");
+    log.info(
+      `[LIVE] Wallet balance: ${solBalance.toFixed(4)} SOL (~$${balanceUsd.toFixed(2)}) — ` +
+      `sufficient for ~${estTxCount} transactions (gas+tip: ${costPerTxSol.toFixed(6)} SOL each)`
+    );
+
+    if (solBalance < MIN_SOL_BALANCE_WARNING) {
+      log.warn(
+        `[LIVE] WARNING: Wallet balance ${solBalance.toFixed(4)} SOL is below ` +
+        `${MIN_SOL_BALANCE_WARNING} SOL safety threshold. Consider funding the wallet.`
+      );
+    }
+
+    if (solBalance < 0.005) {
+      log.error("[LIVE] Wallet SOL balance too low for any transactions. Exiting.");
       process.exit(1);
     }
   }
@@ -193,6 +216,15 @@ async function main() {
       return;
     }
 
+    // In live mode, only execute MarginFi (other protocols don't have executors yet)
+    if (config.mode === "live" && opp.position.protocol !== Protocol.MARGINFI) {
+      log.info(
+        `[LIVE] ${opp.position.protocol} opportunity detected ($${opp.netProfitUsd.toFixed(2)}) — ` +
+        `executor not yet implemented`
+      );
+      return;
+    }
+
     riskManager.markAttempted(opp.position.id);
     stats.liquidationsAttempted++;
 
@@ -206,15 +238,41 @@ async function main() {
         (result.error ? ` [expected: ${result.error}]` : "") +
         ` [${source}]`
       );
-    } else if (result.status === TxStatus.CONFIRMED && result.actualProfitUsd) {
+    } else if (result.status === TxStatus.CONFIRMED) {
       stats.liquidationsSuccessful++;
-      stats.totalProfitUsd = stats.totalProfitUsd.plus(result.actualProfitUsd);
+      safeState.dailySuccesses++;
+
+      const gasLamports = result.gasUsed || 0;
+      const gasSol = gasLamports / 1e9;
+      const gasUsd = new BigNumber(gasSol).times(SOL_PRICE_ESTIMATE_USD);
+      const tipSol = config.jitoTipLamports / 1e9;
+      const tipUsd = new BigNumber(tipSol).times(SOL_PRICE_ESTIMATE_USD);
+      const profitUsd = result.actualProfitUsd ?? new BigNumber(0);
+      const netUsd = profitUsd.minus(gasUsd).minus(tipUsd);
+
+      stats.totalProfitUsd = stats.totalProfitUsd.plus(profitUsd);
+      stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(gasUsd).plus(tipUsd);
+      safeState.dailyProfitUsd = safeState.dailyProfitUsd.plus(netUsd);
+
+      log.info(
+        `[LIVE] Liquidation SUCCESS | Profit: $${profitUsd.toFixed(2)} | ` +
+        `Gas: $${gasUsd.toFixed(4)} | Jito tip: $${tipUsd.toFixed(4)} | ` +
+        `Net: $${netUsd.toFixed(2)} | ` +
+        (result.useFlashLoan ? "Flash loan: YES | " : "") +
+        `TX: ${result.txSignature ?? result.bundleId ?? "?"}`
+      );
       await notifyLiquidationSuccess(config, result);
     } else {
-      stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(
-        new BigNumber(result.gasUsed).div(1e9).times(150)
+      safeState.dailyFailures++;
+      const gasLamports = result.gasUsed || config.maxGasLamports;
+      const gasUsd = new BigNumber(gasLamports).div(1e9).times(SOL_PRICE_ESTIMATE_USD);
+      stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(gasUsd);
+
+      log.error(
+        `[LIVE] Liquidation FAILED | Reason: ${result.error} | ` +
+        `Gas spent: $${gasUsd.toFixed(4)}`
       );
-      await recordFailedGas(config, safeState, result.gasUsed || config.maxGasLamports);
+      await recordFailedGas(config, safeState, gasLamports);
       await notifyLiquidationFailed(config, result);
     }
 
@@ -260,15 +318,23 @@ async function main() {
   // Periodic stats logging
   setInterval(() => {
     const uptime = Math.round((Date.now() - stats.startedAt) / 60000);
-    log.info(
+    let statsLine =
       `[STATS] Uptime: ${uptime}m | Scans: ${stats.totalScans} | ` +
       `Opportunities: ${stats.opportunitiesFound} | ` +
       `Liquidations: ${stats.liquidationsSuccessful}/${stats.liquidationsAttempted} | ` +
       `Profit: $${stats.totalProfitUsd.toFixed(2)} | ` +
-      `WS subscriptions: ${wsMonitor.activeSubscriptions} | ` +
-      `Watchlist: ${scanner.watchlist.size()} | WS alerts: ${wsAlerts}` +
-      (config.mode === "live" ? ` | DailyLoss: $${safeState.dailyGasLossUsd.toFixed(2)}` : "")
-    );
+      `WS subs: ${wsMonitor.activeSubscriptions} | ` +
+      `Watchlist: ${scanner.watchlist.size()} | WS alerts: ${wsAlerts}`;
+
+    if (config.mode === "live") {
+      statsLine +=
+        ` | Daily: profit=$${safeState.dailyProfitUsd.toFixed(2)} ` +
+        `ok=${safeState.dailySuccesses} fail=${safeState.dailyFailures} ` +
+        `gas=$${safeState.dailyGasLossUsd.toFixed(2)} ` +
+        `gasTotal=$${stats.totalGasSpentUsd.toFixed(2)}`;
+    }
+
+    log.info(statsLine);
     riskManager.cleanup();
   }, 60_000);
 

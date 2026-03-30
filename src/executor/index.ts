@@ -111,6 +111,14 @@ export class Executor {
       if (this.config.mode === "simulate") {
         result = await this.simulateTransaction(tx, opportunity);
       } else {
+        const preflight = await this.preflightSimulation(tx);
+        if (!preflight.ok) {
+          log.error(`[LIVE] Pre-flight simulation FAILED — aborting: ${preflight.error}`);
+          return this.failResult(opportunity, `Pre-flight failed: ${preflight.error}`);
+        }
+        log.info(
+          `[LIVE] Pre-flight simulation passed (${preflight.unitsConsumed} CU) — sending real transaction`
+        );
         result = await this.sendTransaction(tx, opportunity);
       }
 
@@ -163,6 +171,27 @@ export class Executor {
     return Executor.EXPECTED_SIM_ERRORS.some((pattern) =>
       combined.includes(pattern)
     );
+  }
+
+  private async preflightSimulation(
+    tx: Transaction
+  ): Promise<{ ok: boolean; error?: string; unitsConsumed?: number }> {
+    try {
+      const { value } = await this.connection.simulateTransaction(tx);
+      if (!value.err) {
+        return { ok: true, unitsConsumed: value.unitsConsumed ?? 0 };
+      }
+
+      if (this.isExpectedSimulateError(value.err, value.logs)) {
+        return { ok: true, unitsConsumed: value.unitsConsumed ?? 0 };
+      }
+
+      const errStr = JSON.stringify(value.err);
+      const failedLog = value.logs?.filter((l) => l.includes("failed"))?.join("; ");
+      return { ok: false, error: failedLog || errStr };
+    } catch (err: any) {
+      return { ok: false, error: err.message ?? String(err) };
+    }
   }
 
   private async simulateTransaction(
