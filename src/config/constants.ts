@@ -9,7 +9,7 @@ BigNumber.config({ DECIMAL_PLACES: 18, ROUNDING_MODE: BigNumber.ROUND_DOWN });
 export const PROTOCOL_CONFIGS: Record<Protocol, ProtocolConfig> = {
   [Protocol.SOLEND]: {
     name: Protocol.SOLEND,
-    programId: new PublicKey("So1endDq2YkqhipRh3WViPa8hFb7GyyiBJAGJ2VqDzz"),
+    programId: new PublicKey("So1endDq2YkqhipRh3WViPa8hdiSpxWy6z3Z6tMCpAo"),
     liquidationBonusBps: 500, // 5%
     minHealthFactor: new BigNumber(1),
   },

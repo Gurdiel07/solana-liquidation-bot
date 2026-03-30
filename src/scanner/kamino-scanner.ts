@@ -11,7 +11,7 @@ const log = createModuleLogger("KAMINO");
 
 const PROGRAM_ID = PROTOCOL_CONFIGS[Protocol.KAMINO].programId;
 const MAIN_MARKET = new PublicKey("7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF");
-const SF_DIVISOR = new BigNumber("1000000000000000000"); // 10^18 scale factor
+const SF_DIVISOR = new BigNumber("1000000000000000000");
 
 const MAX_ACCOUNTS = 2000;
 const BATCH_SIZE = 100;
@@ -21,52 +21,49 @@ const OBLIGATION_DISCRIMINATOR = createHash("sha256")
   .digest()
   .subarray(0, 8);
 
-// ─── Kamino Lend (klend) obligation layout ───
+// ─── Kamino Lend obligation layout (3344 bytes total) ───
 //
-// Anchor zero_copy + repr(C). Offsets include 8-byte discriminator prefix.
+// Verified empirically against mainnet accounts.
 //
-// discriminator(8) tag(8) last_update(32) lending_market(32) owner(32)
-// deposits[8](8*312=2496) lowest_reserve_deposit_ltv(8) deposited_value_sf(16)
-// borrows[5](5*392=1960) borrow_factor_adj_debt_sf(16) borrowed_market_value_sf(16)
+// discriminator(8) tag(8) last_update(16) lending_market(32) owner(32)
+// deposits[8](8*136) lowest_reserve_deposit_ltv(8) deposited_value_sf(16)
+// borrows[5](5*200) borrow_factor_adj_debt_sf(16) borrowed_market_value_sf(16)
 // allowed_borrow_sf(16) unhealthy_borrow_sf(16)
-// deposit_tiers(8) borrow_tiers(5) elevation_group(1)
-// num_obsolete(1) has_debt(1) referrer(32) padding(1008)
+// deposit_tiers(8) borrow_tiers(5) elevation_group(1) num_obsolete(1)
+// has_debt(1) referrer(32) padding(1024)
 
 const OBL = {
-  LENDING_MARKET: 48,
-  OWNER: 80,
-  DEPOSITS_START: 112,
-  DEPOSITED_VALUE_SF: 2616,
-  BORROWS_START: 2632,
-  BORROWED_MARKET_VALUE_SF: 4608,
-  UNHEALTHY_BORROW_SF: 4640,
-  HAS_DEBT: 4671,
+  LENDING_MARKET: 32,
+  OWNER: 64,
+  DEPOSITS_START: 96,
+  DEPOSITED_VALUE_SF: 1192,
+  BORROWS_START: 1208,
+  BORROWED_MARKET_VALUE_SF: 2224,
+  UNHEALTHY_BORROW_SF: 2256,
 } as const;
 
 const MAX_DEPOSITS = 8;
-const DEPOSIT_SIZE = 312;
+const DEPOSIT_SIZE = 136;
 const MAX_BORROWS = 5;
-const BORROW_SIZE = 392;
+const BORROW_SIZE = 200;
 
-// Within a deposit entry (312 bytes, zero_copy repr(C)):
-//   deposit_reserve(32) deposited_amount(8) market_value_sf(16) padding(256)
+// Deposit entry (136 bytes):
+//   deposit_reserve(32) deposited_amount(8) market_value_sf(16) padding(80)
 const DEP = { RESERVE: 0, AMOUNT: 32, MARKET_VALUE_SF: 40 } as const;
 
-// Within a borrow entry (392 bytes):
+// Borrow entry (200 bytes):
 //   borrow_reserve(32) cum_rate_bsf(48) padding(8)
-//   borrowed_amount_sf(16) market_value_sf(16) borrow_factor_adj_sf(16) padding2(256)
+//   borrowed_amount_sf(16) market_value_sf(16) borrow_factor_adj_sf(16) padding2(64)
 const BOR = { RESERVE: 0, BORROWED_SF: 88, MARKET_VALUE_SF: 104 } as const;
 
-// Reserve layout for mint resolution:
-//   discriminator(8) tag(8) last_update(32) lending_market(32) farm_coll(32) farm_debt(32)
-//   liquidity: mint(32) supply_vault(32) fee_vault(32) available(8) borrowed_sf(16)
-//              market_price_sf(16) ts(8) mint_decimals(8)
-const RES = { MINT: 144, DECIMALS: 288 } as const;
+// Reserve layout for mint resolution — verified empirically:
+//   discriminator(8) tag(8) last_update(16) lending_market(32) farm_coll(32) farm_debt(32)
+//   liquidity.mint(32) @ offset 128
+const RES_MINT_OFFSET = 128;
 
 interface ReserveMeta {
   address: PublicKey;
   mint: PublicKey;
-  decimals: number;
 }
 
 function readU128LE(buf: Buffer, offset: number): BigNumber {
@@ -110,14 +107,14 @@ export class KaminoScanner implements IProtocolScanner {
         const infos = await connection.getMultipleAccountsInfo(batch);
         for (let j = 0; j < batch.length; j++) {
           const info = infos[j];
-          if (!info || info.data.length < RES.DECIMALS + 8) continue;
+          if (!info || info.data.length < RES_MINT_OFFSET + 32) continue;
           try {
-            const mint = new PublicKey(info.data.subarray(RES.MINT, RES.MINT + 32));
-            const decimals = Number(info.data.readBigUInt64LE(RES.DECIMALS));
+            const mint = new PublicKey(
+              info.data.subarray(RES_MINT_OFFSET, RES_MINT_OFFSET + 32)
+            );
             this.reserveMap.set(batch[j].toBase58(), {
               address: batch[j],
               mint,
-              decimals: Math.min(decimals, 18),
             });
           } catch {
             // skip malformed reserve
@@ -159,13 +156,7 @@ export class KaminoScanner implements IProtocolScanner {
       let pubkeys = stubs.map((s) => s.pubkey);
       log.info(`Found ${pubkeys.length} obligations (${Date.now() - start}ms)`);
 
-      if (pubkeys.length === 0) {
-        log.warn(
-          `No obligations found for market ${MAIN_MARKET.toBase58().slice(0, 8)}... ` +
-          `— verify MAIN_MARKET and PROGRAM_ID are correct`
-        );
-        return [];
-      }
+      if (pubkeys.length === 0) return [];
 
       if (pubkeys.length > MAX_ACCOUNTS) {
         const maxOff = pubkeys.length - MAX_ACCOUNTS;
@@ -197,7 +188,7 @@ export class KaminoScanner implements IProtocolScanner {
 
         for (let j = 0; j < batch.length; j++) {
           const info = infos[j];
-          if (!info || info.data.length < OBL.HAS_DEBT + 1) continue;
+          if (!info || info.data.length < OBL.UNHEALTHY_BORROW_SF + 16) continue;
           try {
             const parsed = this.parseObligation(batch[j], info.data, reserveSet);
             if (parsed) rawPositions.push(parsed);
@@ -239,9 +230,6 @@ export class KaminoScanner implements IProtocolScanner {
     data: Buffer,
     reserveSet: Set<string>
   ) {
-    const hasDebt = data[OBL.HAS_DEBT];
-    if (!hasDebt) return null;
-
     const borrowedMarketValue = readU128LE(data, OBL.BORROWED_MARKET_VALUE_SF);
     if (borrowedMarketValue.isZero()) return null;
 
@@ -299,22 +287,20 @@ export class KaminoScanner implements IProtocolScanner {
     for (const dep of raw.deposits) {
       const meta = this.reserveMap.get(dep.reserve.toBase58());
       const mint = meta?.mint ?? dep.reserve;
-      const decimals = meta?.decimals ?? 6;
       const symbol = this.mintToSymbol(mint) || "UNKNOWN";
       const priceUsd = await getTokenPriceUsd(mint);
       const amount = priceUsd.gt(0) ? dep.valueUsd.div(priceUsd) : dep.rawAmount;
-      collateral.push({ mint, symbol, amount, decimals, priceUsd, valueUsd: dep.valueUsd });
+      collateral.push({ mint, symbol, amount, decimals: 6, priceUsd, valueUsd: dep.valueUsd });
     }
 
     const debt: AssetAmount[] = [];
     for (const bor of raw.borrows) {
       const meta = this.reserveMap.get(bor.reserve.toBase58());
       const mint = meta?.mint ?? bor.reserve;
-      const decimals = meta?.decimals ?? 6;
       const symbol = this.mintToSymbol(mint) || "UNKNOWN";
       const priceUsd = await getTokenPriceUsd(mint);
       const amount = priceUsd.gt(0) ? bor.valueUsd.div(priceUsd) : bor.rawAmount;
-      debt.push({ mint, symbol, amount, decimals, priceUsd, valueUsd: bor.valueUsd });
+      debt.push({ mint, symbol, amount, decimals: 6, priceUsd, valueUsd: bor.valueUsd });
     }
 
     if (debt.length === 0 || collateral.length === 0) return null;
