@@ -46,22 +46,27 @@ const DEP = { RESERVE: 0, AMOUNT: 32, MARKET_VALUE: 40 } as const;
 //   borrow_reserve(32) cum_borrow_rate_wads(u128,16) borrowed_amount_wads(u128,16) market_value(u128,16) padding(32)
 const BOR = { RESERVE: 0, BORROWED_WADS: 48, MARKET_VALUE: 64 } as const;
 
-// ─── Solend reserve layout offsets (SPL Token Lending Pack format with Switchboard) ───
+// ─── Solend reserve layout offsets (SPL Token Lending Pack, single oracle) ───
+//
+// Empirically verified: reserve accounts are exactly 619 bytes.
 //
 // version(1) last_update(9) lending_market(32)
-// liquidity: mint(32) decimals(1) supply_vault(32) fee_receiver(32) pyth_oracle(32) switchboard_oracle(32)
-//            available_amount(8) borrowed_wads(16) cum_borrow_rate_wads(16) market_price(16)
-// collateral: mint(32) total_supply(8) supply_vault(32)
-// config: ...
+// liquidity: mint(32@42) decimals(1@74) supply_vault(32@75)
+//            fee_receiver(32@107) oracle(32@139)
+//            available_amount(u64@171) borrowed_wads(u128@179) cum_rate_wads(u128@195) market_price(u128@211)
+// collateral: mint(32@227) total_supply(u64@259) supply_vault(32@267)
+// config: ...@299
+const RESERVE_DATA_SIZE = 619;
+
 const RES = {
   LENDING_MARKET: 10,
   LIQ_MINT: 42,
   LIQ_DECIMALS: 74,
   LIQ_SUPPLY_VAULT: 75,
   LIQ_FEE_RECEIVER: 107,
-  COLL_MINT: 259,
-  COLL_SUPPLY_VAULT: 299,
-  MIN_DATA_LEN: 331,
+  COLL_MINT: 227,
+  COLL_SUPPLY_VAULT: 267,
+  MIN_DATA_LEN: 299,
 } as const;
 
 interface SolendReserveMeta {

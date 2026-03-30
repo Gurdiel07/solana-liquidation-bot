@@ -30,23 +30,27 @@ const [LENDING_MARKET_AUTHORITY] = PublicKey.findProgramAddressSync(
   PROGRAM_ID
 );
 
-// ─── Solend reserve binary layout offsets (SPL Token Lending Pack + Switchboard) ───
+// ─── Solend reserve binary layout offsets (SPL Token Lending Pack, single oracle) ───
+//
+// Empirically verified: reserve accounts are exactly 619 bytes.
 //
 // version(1) last_update(9) lending_market(32)
 // liquidity: mint(32@42) decimals(1@74) supply_vault(32@75)
-//            fee_receiver(32@107) pyth_oracle(32@139) switchboard_oracle(32@171)
-//            available_amount(u64@203) borrowed_wads(u128@211) cum_rate_wads(u128@227) market_price(u128@243)
-// collateral: mint(32@259) total_supply(u64@291) supply_vault(32@299)
-//
+//            fee_receiver(32@107) oracle(32@139)
+//            available_amount(u64@171) borrowed_wads(u128@179) cum_rate_wads(u128@195) market_price(u128@211)
+// collateral: mint(32@227) total_supply(u64@259) supply_vault(32@267)
+// config: ...@299
+const RESERVE_DATA_SIZE = 619;
+
 const RES = {
   LENDING_MARKET: 10,
   LIQ_MINT: 42,
   LIQ_DECIMALS: 74,
   LIQ_SUPPLY_VAULT: 75,
   LIQ_FEE_RECEIVER: 107,
-  COLL_MINT: 259,
-  COLL_SUPPLY_VAULT: 299,
-  MIN_DATA_LEN: 331,
+  COLL_MINT: 227,
+  COLL_SUPPLY_VAULT: 267,
+  MIN_DATA_LEN: 299,
 } as const;
 
 const BATCH_SIZE = 100;
@@ -105,6 +109,7 @@ export class SolendLiquidator {
 
     const stubs = await this.connection.getProgramAccounts(PROGRAM_ID, {
       filters: [
+        { dataSize: RESERVE_DATA_SIZE },
         {
           memcmp: {
             offset: RES.LENDING_MARKET,
@@ -115,14 +120,11 @@ export class SolendLiquidator {
       dataSlice: { offset: 0, length: 0 },
     });
 
-    // Solend reserves share the program with obligations; filter by data size.
-    // Reserves are typically ~620+ bytes, obligations are 1300 bytes.
-    // Fetch all stubs, then filter by parsability.
-    log.info(`Found ${stubs.length} accounts with market filter — loading reserves...`);
+    log.info(`Found ${stubs.length} reserve accounts — loading data...`);
 
-    const allPks = stubs.map((s) => s.pubkey);
-    for (let i = 0; i < allPks.length; i += BATCH_SIZE) {
-      const batch = allPks.slice(i, i + BATCH_SIZE);
+    const reservePks = stubs.map((s) => s.pubkey);
+    for (let i = 0; i < reservePks.length; i += BATCH_SIZE) {
+      const batch = reservePks.slice(i, i + BATCH_SIZE);
       let infos;
       try {
         infos = await this.connection.getMultipleAccountsInfo(batch);
@@ -133,10 +135,7 @@ export class SolendLiquidator {
 
       for (let j = 0; j < batch.length; j++) {
         const info = infos[j];
-        if (!info) continue;
-        // Skip obligations (1300 bytes) and too-small accounts
-        if (info.data.length === 1300 || info.data.length < RES.MIN_DATA_LEN)
-          continue;
+        if (!info || info.data.length < RES.MIN_DATA_LEN) continue;
         try {
           const meta = this.parseReserve(batch[j], info.data);
           if (meta) {
