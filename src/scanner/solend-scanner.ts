@@ -18,10 +18,12 @@ const OBLIGATION_DATA_SIZE = 1300;
 
 // ─── Solend obligation layout (SPL Token Lending Pack format) ───
 //
-// version(1) last_update(9) lending_market(32) owner(32)
+// version(1) last_update_slot(8) last_update_stale(1) lending_market(32) owner(32)
 // deposited_value(16) borrowed_value(16) allowed_borrow_value(16)
-// unhealthy_borrow_value(16) deposits_len(1) borrows_len(1)
+// unhealthy_borrow_value(16) padding(64) deposits_len(1) borrows_len(1)
 // data_flat(deposits + borrows)
+//
+// Empirically verified: 64-byte padding sits between unhealthy_borrow_value and deposits_len.
 
 const OBL = {
   LENDING_MARKET: 10,
@@ -30,9 +32,9 @@ const OBL = {
   BORROWED_VALUE: 90,
   ALLOWED_BORROW: 106,
   UNHEALTHY_BORROW: 122,
-  DEPOSITS_LEN: 138,
-  BORROWS_LEN: 139,
-  DATA_FLAT: 140,
+  DEPOSITS_LEN: 202,
+  BORROWS_LEN: 203,
+  DATA_FLAT: 204,
 } as const;
 
 const DEPOSIT_SIZE = 80;
@@ -284,37 +286,40 @@ export class SolendScanner implements IProtocolScanner {
       ? unhealthyBorrow.div(borrowedValue)
       : new BigNumber(999);
 
-    const depositsLen = data[OBL.DEPOSITS_LEN];
-    const borrowsLen = data[OBL.BORROWS_LEN];
-
     const deposits: Array<{ reserve: PublicKey; amount: BigNumber; valueUsd: BigNumber }> = [];
-    for (let d = 0; d < depositsLen; d++) {
-      const base = OBL.DATA_FLAT + d * DEPOSIT_SIZE;
-      if (base + DEPOSIT_SIZE > data.length) break;
-      const reservePk = new PublicKey(data.subarray(base + DEP.RESERVE, base + DEP.RESERVE + 32));
-      if (isEmptyPubkey(reservePk)) continue;
-      const amount = new BigNumber(data.readBigUInt64LE(base + DEP.AMOUNT).toString());
-      const marketValue = readU128LE(data, base + DEP.MARKET_VALUE);
-      if (marketValue.isZero() && amount.isZero()) continue;
-      reserveSet.add(reservePk.toBase58());
-      deposits.push({ reserve: reservePk, amount, valueUsd: marketValue.div(WAD) });
-    }
-
-    const borrowsStart = OBL.DATA_FLAT + depositsLen * DEPOSIT_SIZE;
     const borrows: Array<{ reserve: PublicKey; amountWads: BigNumber; valueUsd: BigNumber }> = [];
-    for (let b = 0; b < borrowsLen; b++) {
-      const base = borrowsStart + b * BORROW_SIZE;
-      if (base + BORROW_SIZE > data.length) break;
-      const reservePk = new PublicKey(data.subarray(base + BOR.RESERVE, base + BOR.RESERVE + 32));
-      if (isEmptyPubkey(reservePk)) continue;
-      const amountWads = readU128LE(data, base + BOR.BORROWED_WADS);
-      const marketValue = readU128LE(data, base + BOR.MARKET_VALUE);
-      if (marketValue.isZero() && amountWads.isZero()) continue;
-      reserveSet.add(reservePk.toBase58());
-      borrows.push({ reserve: reservePk, amountWads, valueUsd: marketValue.div(WAD) });
-    }
 
-    if (deposits.length === 0 || borrows.length === 0) return null;
+    if (data.length >= OBL.DATA_FLAT + DEPOSIT_SIZE) {
+      const depositsLen = data[OBL.DEPOSITS_LEN];
+      const borrowsLen = data[OBL.BORROWS_LEN];
+
+      if (depositsLen <= 10 && borrowsLen <= 10) {
+        for (let d = 0; d < depositsLen; d++) {
+          const base = OBL.DATA_FLAT + d * DEPOSIT_SIZE;
+          if (base + DEPOSIT_SIZE > data.length) break;
+          const reservePk = new PublicKey(data.subarray(base + DEP.RESERVE, base + DEP.RESERVE + 32));
+          if (isEmptyPubkey(reservePk)) continue;
+          const amount = new BigNumber(data.readBigUInt64LE(base + DEP.AMOUNT).toString());
+          const marketValue = readU128LE(data, base + DEP.MARKET_VALUE);
+          if (marketValue.isZero() && amount.isZero()) continue;
+          reserveSet.add(reservePk.toBase58());
+          deposits.push({ reserve: reservePk, amount, valueUsd: marketValue.div(WAD) });
+        }
+
+        const borrowsStart = OBL.DATA_FLAT + depositsLen * DEPOSIT_SIZE;
+        for (let b = 0; b < borrowsLen; b++) {
+          const base = borrowsStart + b * BORROW_SIZE;
+          if (base + BORROW_SIZE > data.length) break;
+          const reservePk = new PublicKey(data.subarray(base + BOR.RESERVE, base + BOR.RESERVE + 32));
+          if (isEmptyPubkey(reservePk)) continue;
+          const amountWads = readU128LE(data, base + BOR.BORROWED_WADS);
+          const marketValue = readU128LE(data, base + BOR.MARKET_VALUE);
+          if (marketValue.isZero() && amountWads.isZero()) continue;
+          reserveSet.add(reservePk.toBase58());
+          borrows.push({ reserve: reservePk, amountWads, valueUsd: marketValue.div(WAD) });
+        }
+      }
+    }
 
     return { pubkey, owner, healthFactor, totalCollateralUsd, totalDebtUsd, deposits, borrows };
   }
@@ -328,7 +333,10 @@ export class SolendScanner implements IProtocolScanner {
     deposits: Array<{ reserve: PublicKey; amount: BigNumber; valueUsd: BigNumber }>;
     borrows: Array<{ reserve: PublicKey; amountWads: BigNumber; valueUsd: BigNumber }>;
   }): Promise<Position | null> {
-    const collateral: AssetAmount[] = [];
+    let collateral: AssetAmount[] = [];
+    let debt: AssetAmount[] = [];
+
+    // Try per-entry resolution first
     for (const dep of raw.deposits) {
       const meta = this.reserveMap.get(dep.reserve.toBase58());
       const mint = meta?.liquidityMint ?? dep.reserve;
@@ -341,7 +349,6 @@ export class SolendScanner implements IProtocolScanner {
       collateral.push({ mint, symbol, amount, decimals, priceUsd, valueUsd: dep.valueUsd });
     }
 
-    const debt: AssetAmount[] = [];
     for (const bor of raw.borrows) {
       const meta = this.reserveMap.get(bor.reserve.toBase58());
       const mint = meta?.liquidityMint ?? bor.reserve;
@@ -352,6 +359,28 @@ export class SolendScanner implements IProtocolScanner {
         ? bor.valueUsd.div(priceUsd)
         : bor.amountWads.div(WAD);
       debt.push({ mint, symbol, amount, decimals, priceUsd, valueUsd: bor.valueUsd });
+    }
+
+    // Fall back to synthetic entries from aggregate USD values when per-entry parsing fails
+    if (collateral.length === 0 && raw.totalCollateralUsd.gt(0)) {
+      collateral = [{
+        mint: PublicKey.default,
+        symbol: "SOLEND_COLLATERAL",
+        amount: raw.totalCollateralUsd,
+        decimals: 6,
+        priceUsd: new BigNumber(1),
+        valueUsd: raw.totalCollateralUsd,
+      }];
+    }
+    if (debt.length === 0 && raw.totalDebtUsd.gt(0)) {
+      debt = [{
+        mint: PublicKey.default,
+        symbol: "SOLEND_DEBT",
+        amount: raw.totalDebtUsd,
+        decimals: 6,
+        priceUsd: new BigNumber(1),
+        valueUsd: raw.totalDebtUsd,
+      }];
     }
 
     if (debt.length === 0 || collateral.length === 0) return null;
