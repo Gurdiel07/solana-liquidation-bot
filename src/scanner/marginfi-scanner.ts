@@ -16,7 +16,7 @@ import { getTokenPriceUsd } from "../utils/price-feed";
 
 const log = createModuleLogger("MARGINFI");
 
-const MAX_ACCOUNTS = 2000;
+const MAX_ACCOUNTS = 500;
 const BATCH_SIZE = 100;
 
 const MARGINFI_CONFIG = getConfig("production");

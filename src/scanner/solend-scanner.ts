@@ -12,7 +12,7 @@ const PROGRAM_ID = PROTOCOL_CONFIGS[Protocol.SOLEND].programId;
 const MAIN_MARKET = new PublicKey("4UpD2fh7xH3VP9QQaXtsS1YY3bxzWhtfpks7FatyKvdY");
 const WAD = new BigNumber("1000000000000000000");
 
-const MAX_ACCOUNTS = 2000;
+const MAX_ACCOUNTS = 500;
 const BATCH_SIZE = 100;
 const OBLIGATION_DATA_SIZE = 1300;
 

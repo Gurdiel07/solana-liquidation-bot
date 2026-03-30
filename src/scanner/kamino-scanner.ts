@@ -13,7 +13,7 @@ const PROGRAM_ID = PROTOCOL_CONFIGS[Protocol.KAMINO].programId;
 const MAIN_MARKET = new PublicKey("7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF");
 const SF_DIVISOR = new BigNumber("1000000000000000000");
 
-const MAX_ACCOUNTS = 2000;
+const MAX_ACCOUNTS = 500;
 const BATCH_SIZE = 100;
 
 const OBLIGATION_DISCRIMINATOR = createHash("sha256")
