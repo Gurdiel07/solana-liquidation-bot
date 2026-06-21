@@ -7,6 +7,7 @@ export enum Protocol {
   SOLEND = "solend",
   MARGINFI = "marginfi",
   KAMINO = "kamino",
+  DRIFT = "drift",
 }
 
 export interface ProtocolConfig {
@@ -127,4 +128,6 @@ export interface BotConfig {
   minCoverageRatio: number;
   maxDailyLossUsd: number;
   liquidatorMarginfiAccount?: string;
+  jupiterApiKey?: string;
+  customAltAddress?: string;
 }

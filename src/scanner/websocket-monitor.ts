@@ -15,6 +15,7 @@ export type AlertCallback = (position: Position) => void;
 export class WebSocketMonitor {
   private subscriptions = new Map<string, number>();
   private processing = new Set<string>();
+  private alertHf: number;
 
   constructor(
     private connection: Connection,
@@ -23,7 +24,12 @@ export class WebSocketMonitor {
     private threshold: number,
     private maxSubscriptions: number,
     private watchlist: Watchlist
-  ) {}
+  ) {
+    // Alert slightly before HF reaches 1.0 to beat competitors, while still allowing
+    // preflight/risk guards to reject false positives.
+    const env = parseFloat(process.env.WS_ALERT_HF || "");
+    this.alertHf = Number.isFinite(env) && env > 0 ? env : 1.02;
+  }
 
   subscribe(address: PublicKey): void {
     const key = address.toBase58();
@@ -44,7 +50,7 @@ export class WebSocketMonitor {
 
           const hf = position.healthFactor.toNumber();
 
-          if (position.healthFactor.lte(1)) {
+          if (position.healthFactor.lte(this.alertHf)) {
             log.info(
               `Alert: ${key.slice(0, 8)}... HF dropped to ${hf.toFixed(4)}!`
             );

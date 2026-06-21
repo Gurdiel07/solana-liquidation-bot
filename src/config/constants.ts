@@ -25,6 +25,12 @@ export const PROTOCOL_CONFIGS: Record<Protocol, ProtocolConfig> = {
     liquidationBonusBps: 500,
     minHealthFactor: new BigNumber(1),
   },
+  [Protocol.DRIFT]: {
+    name: Protocol.DRIFT,
+    programId: new PublicKey("dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"),
+    liquidationBonusBps: 500,
+    minHealthFactor: new BigNumber(1),
+  },
 };
 
 // ─── Known Token Mints ───

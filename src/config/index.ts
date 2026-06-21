@@ -82,5 +82,7 @@ export function loadConfig(): BotConfig {
     maxWsSubscriptions: parseInt(
       process.env.MAX_WS_SUBSCRIPTIONS || String(DEFAULT_MAX_WS_SUBSCRIPTIONS)
     ),
+    jupiterApiKey: process.env.JUPITER_API_KEY || undefined,
+    customAltAddress: process.env.CUSTOM_ALT_ADDRESS || undefined,
   };
 }

@@ -1,7 +1,7 @@
 import { loadConfig } from "./config";
 import { Scanner } from "./scanner";
 import { Analyzer } from "./analyzer";
-import { Executor } from "./executor";
+import { Executor, ExecuteOptions } from "./executor";
 import { RiskManager } from "./risk";
 import { WebSocketMonitor } from "./scanner/websocket-monitor";
 import { BotConfig, BotStats, LiquidationOpportunity, Position, Protocol, TxStatus } from "./types";
@@ -172,12 +172,6 @@ async function main() {
   const riskManager = new RiskManager(config);
   const safeState = newSafeStartState();
 
-  let executor: Executor | null = null;
-  if (config.mode !== "dry-run") {
-    executor = new Executor(config);
-    await executor.initialize();
-  }
-
   const stats: BotStats = {
     startedAt: Date.now(),
     totalScans: 0,
@@ -189,102 +183,172 @@ async function main() {
     totalGasSpentUsd: new BigNumber(0),
   };
 
+  let executor: Executor | null = null;
+  if (config.mode !== "dry-run") {
+    executor = new Executor(config);
+    await executor.initialize();
+    executor.onBundleLanded = (result) => {
+      stats.liquidationsSuccessful++;
+      safeState.dailySuccesses++;
+      const profitUsd = result.actualProfitUsd ?? new BigNumber(0);
+      stats.totalProfitUsd = stats.totalProfitUsd.plus(profitUsd);
+      log.info(
+        `[LANDED] Liquidation CONFIRMED on-chain | Profit: $${profitUsd.toFixed(2)} | ` +
+        `TX: ${result.txSignature ?? result.bundleId ?? "?"}`
+      );
+      notifyLiquidationSuccess(config, result).catch(() => {});
+    };
+  }
+
   let wsAlerts = 0;
+  const deprecatedAccountBlocklist = new Set<string>();
+  const inFlightPositions = new Set<string>();
+  const noRouteCooldown = new Map<string, number>();
+  const NO_ROUTE_COOLDOWN_MS = 10 * 60_000;
 
   // ─── Shared opportunity handler ───
 
   async function processOpportunity(opp: LiquidationOpportunity, source: string): Promise<void> {
+    const posKey = opp.position.accountAddress.toBase58();
+    if (deprecatedAccountBlocklist.has(posKey)) return;
+    if (inFlightPositions.has(posKey)) return;
+    const cooldownUntil = noRouteCooldown.get(posKey);
+    if (cooldownUntil && Date.now() < cooldownUntil) return;
     if (!riskManager.shouldExecute(opp)) return;
 
-    const guard = passesSafeStartGuards(config, opp, safeState);
-    if (!guard.ok) {
-      log.info(`[SAFE] Skipped ${opp.position.id}: ${guard.reason}`);
-      return;
-    }
+    inFlightPositions.add(posKey);
+    try {
+      const guard = passesSafeStartGuards(config, opp, safeState);
+      if (!guard.ok) {
+        log.info(`[SAFE] Skipped ${opp.position.id}: ${guard.reason}`);
+        return;
+      }
 
-    if (config.mode === "dry-run") {
-      log.info(
-        `[DRY-RUN] Would liquidate ${opp.position.id} — ` +
-        `debt: $${opp.debtToRepay.valueUsd.toFixed(2)}, ` +
-        `collateral: $${opp.collateralToReceive.valueUsd.toFixed(2)}, ` +
-        `est. profit: $${opp.netProfitUsd.toFixed(2)}, ` +
-        `coverage: ${opp.collateralCoverageRatio.toFixed(3)}` +
-        (opp.collateralCoverageRatio.lt(0.5) ? " ⚠ uncertain (coverage < 0.5)" : "") +
-        ` [${source}]`
-      );
+      if (config.mode === "dry-run") {
+        log.info(
+          `[DRY-RUN] Would liquidate ${opp.position.id} — ` +
+          `debt: $${opp.debtToRepay.valueUsd.toFixed(2)}, ` +
+          `collateral: $${opp.collateralToReceive.valueUsd.toFixed(2)}, ` +
+          `est. profit: $${opp.netProfitUsd.toFixed(2)}, ` +
+          `coverage: ${opp.collateralCoverageRatio.toFixed(3)}` +
+          (opp.collateralCoverageRatio.lt(0.5) ? " ⚠ uncertain (coverage < 0.5)" : "") +
+          ` [${source}]`
+        );
+        stats.liquidationsAttempted++;
+        return;
+      }
+
+      riskManager.markAttempted(opp.position.id);
       stats.liquidationsAttempted++;
-      return;
+
+      const execOpts: ExecuteOptions | undefined =
+        source === "WS_ALERT_CRITICAL"
+          ? { priorityFeeMultiplier: 1.8, jitoTipMultiplier: 2.0, label: "FASTLANE" }
+          : source === "WS_ALERT"
+            ? { priorityFeeMultiplier: 1.25, jitoTipMultiplier: 1.25, label: "FASTLANE" }
+            : undefined;
+
+      const result = await executor!.execute(opp, execOpts);
+
+      if (result.status === TxStatus.SIMULATED) {
+        stats.liquidationsSuccessful++;
+        log.info(
+          `[SIMULATE] Instruction structure validated for ${opp.position.id} ` +
+          `(${result.simulationUnitsConsumed ?? "?"} CU)` +
+          (result.error ? ` [expected: ${result.error}]` : "") +
+          ` [${source}]`
+        );
+      } else if (result.status === TxStatus.SUBMITTED) {
+        log.info(
+          `[LIVE] Bundle submitted for ${opp.position.id} | ` +
+          `est. profit: $${opp.netProfitUsd.toFixed(2)} | ` +
+          `bundle: ${result.bundleId?.slice(0, 16)}... (awaiting confirmation)`
+        );
+      } else if (result.status === TxStatus.CONFIRMED) {
+        stats.liquidationsSuccessful++;
+        safeState.dailySuccesses++;
+
+        const gasLamports = result.gasUsed || 0;
+        const gasSol = gasLamports / 1e9;
+        const gasUsd = new BigNumber(gasSol).times(SOL_PRICE_ESTIMATE_USD);
+        const tipSol = config.jitoTipLamports / 1e9;
+        const tipUsd = new BigNumber(tipSol).times(SOL_PRICE_ESTIMATE_USD);
+        const profitUsd = result.actualProfitUsd ?? new BigNumber(0);
+        const netUsd = profitUsd.minus(gasUsd).minus(tipUsd);
+
+        stats.totalProfitUsd = stats.totalProfitUsd.plus(profitUsd);
+        stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(gasUsd).plus(tipUsd);
+        safeState.dailyProfitUsd = safeState.dailyProfitUsd.plus(netUsd);
+
+        log.info(
+          `[LIVE] Liquidation SUCCESS | Profit: $${profitUsd.toFixed(2)} | ` +
+          `Gas: $${gasUsd.toFixed(4)} | Jito tip: $${tipUsd.toFixed(4)} | ` +
+          `Net: $${netUsd.toFixed(2)} | ` +
+          (result.useFlashLoan ? "Flash loan: YES | " : "") +
+          `TX: ${result.txSignature ?? result.bundleId ?? "?"}`
+        );
+        await notifyLiquidationSuccess(config, result);
+      } else {
+        safeState.dailyFailures++;
+
+        const noGasSpent =
+          result.error?.startsWith("Pre-flight failed") ||
+          result.error?.startsWith("Skipped:");
+        if (noGasSpent) {
+          log.warn(
+            `[LIVE] Rejected: ${result.error} (no SOL spent)`
+          );
+          if (result.error?.includes("invalid/deprecated banks")) {
+            deprecatedAccountBlocklist.add(posKey);
+          }
+          const nearMiss =
+            opp.position.healthFactor.lt(1.05) &&
+            (result.error?.includes("0x1780") ||
+             result.error?.includes("ObligationHealthy") ||
+             result.error?.includes("IllegalLiquidation") ||
+             result.error?.includes("0xbbf"));
+          if (nearMiss) {
+            riskManager.clearCooldown(opp.position.id);
+          }
+        } else {
+          if (result.error?.includes("No routes") || result.error?.includes("insufficient SOL for 2-step")) {
+            noRouteCooldown.set(posKey, Date.now() + NO_ROUTE_COOLDOWN_MS);
+            log.info(`[COOLDOWN] ${posKey.slice(0, 12)}... skipped for 10min (no route / low SOL)`);
+          }
+          const gasLamports = result.gasUsed || config.maxGasLamports;
+          const gasUsd = new BigNumber(gasLamports).div(1e9).times(SOL_PRICE_ESTIMATE_USD);
+          stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(gasUsd);
+          log.error(
+            `[LIVE] Liquidation FAILED | Reason: ${result.error} | ` +
+            `Gas spent: $${gasUsd.toFixed(4)}`
+          );
+          await recordFailedGas(config, safeState, gasLamports);
+        }
+        await notifyLiquidationFailed(config, result);
+      }
+
+      riskManager.markCompleted();
+    } finally {
+      inFlightPositions.delete(posKey);
     }
-
-    // In live mode, only execute MarginFi (other protocols don't have executors yet)
-    if (config.mode === "live" && opp.position.protocol !== Protocol.MARGINFI) {
-      log.info(
-        `[LIVE] ${opp.position.protocol} opportunity detected ($${opp.netProfitUsd.toFixed(2)}) — ` +
-        `executor not yet implemented`
-      );
-      return;
-    }
-
-    riskManager.markAttempted(opp.position.id);
-    stats.liquidationsAttempted++;
-
-    const result = await executor!.execute(opp);
-
-    if (result.status === TxStatus.SIMULATED) {
-      stats.liquidationsSuccessful++;
-      log.info(
-        `[SIMULATE] Instruction structure validated for ${opp.position.id} ` +
-        `(${result.simulationUnitsConsumed ?? "?"} CU)` +
-        (result.error ? ` [expected: ${result.error}]` : "") +
-        ` [${source}]`
-      );
-    } else if (result.status === TxStatus.CONFIRMED) {
-      stats.liquidationsSuccessful++;
-      safeState.dailySuccesses++;
-
-      const gasLamports = result.gasUsed || 0;
-      const gasSol = gasLamports / 1e9;
-      const gasUsd = new BigNumber(gasSol).times(SOL_PRICE_ESTIMATE_USD);
-      const tipSol = config.jitoTipLamports / 1e9;
-      const tipUsd = new BigNumber(tipSol).times(SOL_PRICE_ESTIMATE_USD);
-      const profitUsd = result.actualProfitUsd ?? new BigNumber(0);
-      const netUsd = profitUsd.minus(gasUsd).minus(tipUsd);
-
-      stats.totalProfitUsd = stats.totalProfitUsd.plus(profitUsd);
-      stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(gasUsd).plus(tipUsd);
-      safeState.dailyProfitUsd = safeState.dailyProfitUsd.plus(netUsd);
-
-      log.info(
-        `[LIVE] Liquidation SUCCESS | Profit: $${profitUsd.toFixed(2)} | ` +
-        `Gas: $${gasUsd.toFixed(4)} | Jito tip: $${tipUsd.toFixed(4)} | ` +
-        `Net: $${netUsd.toFixed(2)} | ` +
-        (result.useFlashLoan ? "Flash loan: YES | " : "") +
-        `TX: ${result.txSignature ?? result.bundleId ?? "?"}`
-      );
-      await notifyLiquidationSuccess(config, result);
-    } else {
-      safeState.dailyFailures++;
-      const gasLamports = result.gasUsed || config.maxGasLamports;
-      const gasUsd = new BigNumber(gasLamports).div(1e9).times(SOL_PRICE_ESTIMATE_USD);
-      stats.totalGasSpentUsd = stats.totalGasSpentUsd.plus(gasUsd);
-
-      log.error(
-        `[LIVE] Liquidation FAILED | Reason: ${result.error} | ` +
-        `Gas spent: $${gasUsd.toFixed(4)}`
-      );
-      await recordFailedGas(config, safeState, gasLamports);
-      await notifyLiquidationFailed(config, result);
-    }
-
-    riskManager.markCompleted();
   }
 
   async function handlePositions(positions: Position[], source: string): Promise<void> {
     const opportunities = analyzer.analyze(positions);
     stats.opportunitiesFound += opportunities.length;
 
-    for (const opp of opportunities) {
-      await processOpportunity(opp, source);
+    if (opportunities.length <= 1) {
+      for (const opp of opportunities) {
+        await processOpportunity(opp, source);
+      }
+    } else {
+      const top = opportunities.slice(0, 10);
+      log.info(
+        `[PARALLEL] Processing top ${top.length} of ${opportunities.length} opportunities concurrently`
+      );
+      await Promise.allSettled(
+        top.map((opp) => processOpportunity(opp, source))
+      );
     }
   }
 
@@ -296,10 +360,11 @@ async function main() {
     scanner.accountParser,
     (position: Position) => {
       wsAlerts++;
+      const src = position.healthFactor.lte(1) ? "WS_ALERT_CRITICAL" : "WS_ALERT";
       log.info(
         `[WS_ALERT] Real-time liquidation alert: ${position.id} (HF=${position.healthFactor.toFixed(4)})`
       );
-      handlePositions([position], "WS_ALERT").catch((err) =>
+      handlePositions([position], src).catch((err) =>
         log.error(`[WS_ALERT] Pipeline error: ${err}`)
       );
     },

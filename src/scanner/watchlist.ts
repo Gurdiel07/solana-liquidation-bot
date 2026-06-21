@@ -6,6 +6,7 @@ const log = createModuleLogger("WATCHLIST");
 interface WatchlistEntry {
   address: PublicKey;
   hf: number;
+  protocol: string;
 }
 
 export class Watchlist {
@@ -16,12 +17,12 @@ export class Watchlist {
     this.threshold = threshold;
   }
 
-  add(address: PublicKey, healthFactor: number): boolean {
+  add(address: PublicKey, healthFactor: number, protocol?: string): boolean {
     if (healthFactor > this.threshold || healthFactor <= 0) return false;
 
     const key = address.toBase58();
     const isNew = !this.entries.has(key);
-    this.entries.set(key, { address, hf: healthFactor });
+    this.entries.set(key, { address, hf: healthFactor, protocol: protocol || "unknown" });
 
     if (isNew) {
       log.info(
@@ -59,16 +60,21 @@ export class Watchlist {
 
   updateHf(address: PublicKey, hf: number): void {
     const key = address.toBase58();
-    if (!this.entries.has(key)) return;
+    const existing = this.entries.get(key);
+    if (!existing) return;
 
     if (hf > this.threshold) {
       this.remove(address);
     } else {
-      this.entries.set(key, { address, hf });
+      this.entries.set(key, { address, hf, protocol: existing.protocol });
     }
   }
 
   has(address: PublicKey): boolean {
     return this.entries.has(address.toBase58());
+  }
+
+  getProtocol(address: PublicKey): string | undefined {
+    return this.entries.get(address.toBase58())?.protocol;
   }
 }

@@ -151,23 +151,11 @@ async function createMarginFiAccount(
 ): Promise<PublicKey> {
   const newAccount = Keypair.generate();
 
-  const space = MARGINFI_ACCOUNT_SIZE;
-  const rentExempt = await connection.getMinimumBalanceForRentExemption(space);
+  console.log("Creating MarginFi account (Anchor init handles allocation)...");
 
-  console.log(
-    `Creating MarginFi account (${space} bytes, rent: ${(rentExempt / 1e9).toFixed(6)} SOL)...`
-  );
-
-  // Allocate the account via SystemProgram first
-  const createAccountIx = SystemProgram.createAccount({
-    fromPubkey: wallet.publicKey,
-    newAccountPubkey: newAccount.publicKey,
-    lamports: rentExempt,
-    space,
-    programId: MARGINFI_PROGRAM_ID,
-  });
-
-  // Build the initialize instruction
+  // Anchor's `init` macro on marginfi_account_initialize handles:
+  //   SystemProgram.createAccount (space + rent) internally.
+  // We only send the init instruction — no separate createAccount.
   const initIx = {
     programId: MARGINFI_PROGRAM_ID,
     keys: [
@@ -184,7 +172,6 @@ async function createMarginFiAccount(
   tx.add(
     ComputeBudgetProgram.setComputeUnitLimit({ units: 100_000 }),
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50_000 }),
-    createAccountIx,
     initIx
   );
 

@@ -8,6 +8,7 @@ import {
 import {
   TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
+  createAssociatedTokenAccountIdempotentInstruction,
 } from "@solana/spl-token";
 import BigNumber from "bignumber.js";
 import { LiquidationOpportunity, BotConfig, Protocol } from "../types";
@@ -55,8 +56,8 @@ const RES = {
 
 const BATCH_SIZE = 100;
 
-const JUPITER_QUOTE_URL = "https://quote-api.jup.ag/v6/quote";
-const JUPITER_SWAP_IX_URL = "https://quote-api.jup.ag/v6/swap-instructions";
+const JUPITER_QUOTE_URL = "https://api.jup.ag/swap/v1/quote";
+const JUPITER_SWAP_IX_URL = "https://api.jup.ag/swap/v1/swap-instructions";
 const DEFAULT_SLIPPAGE_BPS = 50;
 
 // ─── Types ───
@@ -81,6 +82,7 @@ interface JupiterSwapIxResponse {
   setupInstructions?: JupiterIxPayload[];
   swapInstruction?: JupiterIxPayload;
   cleanupInstruction?: JupiterIxPayload;
+  addressLookupTableAddresses?: string[];
 }
 
 // ─── Class ───
@@ -156,8 +158,9 @@ export class SolendLiquidator {
   // ──────────────────────────────────────────────
 
   async buildLiquidationInstructions(
-    opportunity: LiquidationOpportunity
-  ): Promise<TransactionInstruction[]> {
+    opportunity: LiquidationOpportunity,
+    options?: { skipPreSwap?: boolean; skipAtaCreation?: boolean }
+  ): Promise<{ instructions: TransactionInstruction[]; altAddresses: string[] }> {
     const { position, debtToRepay, collateralToReceive } = opportunity;
 
     log.info(
@@ -270,40 +273,105 @@ export class SolendLiquidator {
       `Solend liquidation IX built: 15 accounts, ${rawAmount.toFixed(0)} raw debt`
     );
 
-    const instructions: TransactionInstruction[] = [liquidateIx];
-
-    // Jupiter swap (collateral → USDC) if needed
-    if (!collateralToReceive.mint.equals(TOKEN_MINTS.USDC)) {
-      const colDecimals =
-        collateralToReceive.decimals ||
-        withdrawReserve.liquidityMintDecimals ||
-        6;
-      const colRaw = collateralToReceive.amount
-        .times(new BigNumber(10).pow(colDecimals))
-        .integerValue(BigNumber.ROUND_DOWN);
-
-      try {
-        const swapIxs = await this.buildJupiterSwapIxs(
-          collateralToReceive.mint,
-          TOKEN_MINTS.USDC,
-          colRaw.toFixed(0),
-          DEFAULT_SLIPPAGE_BPS
-        );
-        instructions.push(...swapIxs);
-        log.info(
-          `Jupiter swap attached: ${collateralToReceive.symbol} → USDC`
-        );
-      } catch (err) {
-        log.warn(
-          `Jupiter swap unavailable — returning liquidation-only IXs: ${err}`
-        );
-      }
-    } else {
-      log.info("Collateral is USDC — no swap needed");
+    const ataIxs: TransactionInstruction[] = [];
+    if (!options?.skipAtaCreation) {
+      ataIxs.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          this.wallet.publicKey,
+          userSourceLiquidity,
+          this.wallet.publicKey,
+          repayReserve.liquidityMint
+        ),
+        createAssociatedTokenAccountIdempotentInstruction(
+          this.wallet.publicKey,
+          userDestinationCollateral,
+          this.wallet.publicKey,
+          withdrawReserve.collateralMint
+        ),
+        createAssociatedTokenAccountIdempotentInstruction(
+          this.wallet.publicKey,
+          userDestinationLiquidity,
+          this.wallet.publicKey,
+          withdrawReserve.liquidityMint
+        )
+      );
     }
 
+    let altAddresses: string[] = [];
+    const preSwapIxs: TransactionInstruction[] = [];
+
+    if (!options?.skipPreSwap) {
+      const WSOL = new PublicKey("So11111111111111111111111111111111111111112");
+      if (!debtToRepay.mint.equals(WSOL)) {
+        try {
+          const swapResult = await this.buildJupiterSwapIxs(
+            WSOL,
+            debtToRepay.mint,
+            rawAmount.toFixed(0),
+            DEFAULT_SLIPPAGE_BPS,
+            "ExactOut"
+          );
+          preSwapIxs.push(...swapResult.instructions);
+          altAddresses = swapResult.altAddresses;
+          log.info(
+            `Pre-swap: SOL → ${debtToRepay.symbol} (ExactOut ${rawAmount.toFixed(0)} raw, ${altAddresses.length} ALTs)`
+          );
+        } catch (err) {
+          log.warn(`Jupiter pre-swap unavailable — liquidation will likely fail: ${err}`);
+        }
+      } else {
+        log.info("Debt is SOL — no pre-swap needed");
+      }
+    }
+
+    // Order: ATAs → pre-swap (SOL→debt) → liquidation
+    const instructions: TransactionInstruction[] = [
+      ...ataIxs,
+      ...preSwapIxs,
+      liquidateIx,
+    ];
+
     log.info(`Instruction set ready: ${instructions.length} IXs`);
-    return instructions;
+    return { instructions, altAddresses };
+  }
+
+  /**
+   * Build only ATAs + liquidation IX, without any Jupiter swap.
+   * Used by cross-protocol flash loan wrapping.
+   */
+  async buildRawLiquidationIxs(
+    opportunity: LiquidationOpportunity,
+    options?: { skipAtaCreation?: boolean }
+  ): Promise<TransactionInstruction[]> {
+    const result = await this.buildLiquidationInstructions(opportunity, {
+      skipPreSwap: true,
+      skipAtaCreation: options?.skipAtaCreation,
+    });
+    return result.instructions;
+  }
+
+  getRequiredAtas(opportunity: LiquidationOpportunity): {
+    mints: PublicKey[];
+    atas: { mint: PublicKey; ata: PublicKey }[];
+  } {
+    const { debtToRepay, collateralToReceive } = opportunity;
+    const repayReserve = this.resolveReserveForMint(debtToRepay.mint);
+    const withdrawReserve = this.resolveReserveForMint(collateralToReceive.mint);
+    if (!repayReserve || !withdrawReserve) return { mints: [], atas: [] };
+
+    const mints = [
+      repayReserve.liquidityMint,
+      withdrawReserve.collateralMint,
+      withdrawReserve.liquidityMint,
+    ];
+    const uniqueMints = [...new Map(mints.map((m) => [m.toBase58(), m])).values()];
+    return {
+      mints: uniqueMints,
+      atas: uniqueMints.map((mint) => ({
+        mint,
+        ata: getAssociatedTokenAddressSync(mint, this.wallet.publicKey),
+      })),
+    };
   }
 
   // ──────────────────────────────────────────────
@@ -367,17 +435,24 @@ export class SolendLiquidator {
     inputMint: PublicKey,
     outputMint: PublicKey,
     amountRaw: string,
-    slippageBps: number
-  ): Promise<TransactionInstruction[]> {
+    slippageBps: number,
+    swapMode: "ExactIn" | "ExactOut" = "ExactIn"
+  ): Promise<{ instructions: TransactionInstruction[]; altAddresses: string[] }> {
     const quoteParams = new URLSearchParams({
       inputMint: inputMint.toBase58(),
       outputMint: outputMint.toBase58(),
+      swapMode,
       amount: amountRaw,
       slippageBps: slippageBps.toString(),
       onlyDirectRoutes: "false",
     });
 
-    const quoteRes = await fetch(`${JUPITER_QUOTE_URL}?${quoteParams}`);
+    const headers: Record<string, string> = {};
+    if (this.config.jupiterApiKey) {
+      headers["x-api-key"] = this.config.jupiterApiKey;
+    }
+
+    const quoteRes = await fetch(`${JUPITER_QUOTE_URL}?${quoteParams}`, { headers });
     if (!quoteRes.ok) {
       throw new Error(
         `Jupiter quote failed: ${quoteRes.status} ${await quoteRes.text()}`
@@ -387,7 +462,7 @@ export class SolendLiquidator {
 
     const swapRes = await fetch(JUPITER_SWAP_IX_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({
         quoteResponse: quoteData,
         userPublicKey: this.wallet.publicKey.toBase58(),
@@ -402,6 +477,7 @@ export class SolendLiquidator {
       );
     }
     const swapData = (await swapRes.json()) as JupiterSwapIxResponse;
+    const altAddresses = swapData.addressLookupTableAddresses ?? [];
 
     const instructions: TransactionInstruction[] = [];
 
@@ -421,7 +497,7 @@ export class SolendLiquidator {
       );
     }
 
-    return instructions;
+    return { instructions, altAddresses };
   }
 
   private static deserializeJupiterIx(

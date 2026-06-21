@@ -16,8 +16,13 @@ import { getTokenPriceUsd } from "../utils/price-feed";
 
 const log = createModuleLogger("MARGINFI");
 
-const MAX_ACCOUNTS = 500;
+const MAX_ACCOUNTS = 8000;
 const BATCH_SIZE = 100;
+
+const RAW_BALANCE_START = 72;
+const RAW_BALANCE_STRIDE = 152;
+const RAW_BANK_KEY_OFF = 8;
+const RAW_MAX_BALANCES = 16;
 
 const MARGINFI_CONFIG = getConfig("production");
 const PROGRAM_ID = MARGINFI_CONFIG.programId;
@@ -60,6 +65,9 @@ export class MarginFiScanner implements IProtocolScanner {
   readonly protocol = Protocol.MARGINFI;
   private bankMap = new Map<string, Bank>();
   private banksLoaded = false;
+  private cachedPubkeys: PublicKey[] = [];
+  private lastKeyFetchAt = 0;
+  private static KEY_CACHE_TTL_MS = 300_000;
 
   async fetchAllPositions(connection: Connection): Promise<Position[]> {
     return this.scanPositions(connection, Infinity);
@@ -136,30 +144,36 @@ export class MarginFiScanner implements IProtocolScanner {
     try {
       await this.loadBanks(connection);
 
-      log.info("Fetching MarginFi account keys...");
-      const stubs = await connection.getProgramAccounts(PROGRAM_ID, {
-        filters: [
-          {
-            memcmp: {
-              offset: 0,
-              bytes: ACCOUNT_DISCRIMINATOR.toString("base64"),
-              encoding: "base64",
+      const now = Date.now();
+      if (this.cachedPubkeys.length === 0 || now - this.lastKeyFetchAt >= MarginFiScanner.KEY_CACHE_TTL_MS) {
+        log.info("Fetching MarginFi account keys...");
+        const stubs = await connection.getProgramAccounts(PROGRAM_ID, {
+          filters: [
+            {
+              memcmp: {
+                offset: 0,
+                bytes: ACCOUNT_DISCRIMINATOR.toString("base64"),
+                encoding: "base64",
+              },
             },
-          },
-          {
-            memcmp: {
-              offset: 8,
-              bytes: GROUP_PK.toBase58(),
+            {
+              memcmp: {
+                offset: 8,
+                bytes: GROUP_PK.toBase58(),
+              },
             },
-          },
-        ],
-        dataSlice: { offset: 0, length: 0 },
-      });
+          ],
+          dataSlice: { offset: 0, length: 0 },
+        });
 
-      let pubkeys = stubs.map((s) => s.pubkey);
-      log.info(
-        `Found ${pubkeys.length} accounts (${Date.now() - start}ms)`
-      );
+        this.cachedPubkeys = stubs.map((s) => s.pubkey);
+        this.lastKeyFetchAt = Date.now();
+        log.info(`Key cache refreshed: ${this.cachedPubkeys.length} accounts (${Date.now() - start}ms)`);
+      } else {
+        log.info(`Using cached keys: ${this.cachedPubkeys.length} accounts`);
+      }
+
+      let pubkeys = [...this.cachedPubkeys];
 
       if (pubkeys.length > MAX_ACCOUNTS) {
         // Random-offset sampling: pick a random starting point so that each
@@ -192,6 +206,8 @@ export class MarginFiScanner implements IProtocolScanner {
           if (!info) continue;
 
           try {
+            if (this.hasDeprecatedBankRefs(info.data)) continue;
+
             const rawSnake = CODER.accounts.decode(
               "MarginfiAccount",
               info.data
@@ -239,10 +255,16 @@ export class MarginFiScanner implements IProtocolScanner {
     const debt: AssetAmount[] = [];
     let totalCollateralUsd = new BigNumber(0);
     let totalDebtUsd = new BigNumber(0);
+    let weightedCollateralUsd = new BigNumber(0);
+    let weightedDebtUsd = new BigNumber(0);
 
+    let hasUnknownBanks = false;
     for (const balance of mfiAccount.activeBalances) {
       const bank = this.bankMap.get(balance.bankPk.toBase58());
-      if (!bank) continue;
+      if (!bank) {
+        hasUnknownBanks = true;
+        continue;
+      }
 
       const { assets: assetQty, liabilities: liabQty } =
         balance.computeQuantityUi(bank);
@@ -261,6 +283,15 @@ export class MarginFiScanner implements IProtocolScanner {
           valueUsd,
         });
         totalCollateralUsd = totalCollateralUsd.plus(valueUsd);
+
+        try {
+          const aw = bank.config.assetWeightMaint;
+          weightedCollateralUsd = weightedCollateralUsd.plus(
+            valueUsd.times(aw && aw.gt(0) ? aw : 1)
+          );
+        } catch {
+          weightedCollateralUsd = weightedCollateralUsd.plus(valueUsd);
+        }
       }
 
       if (liabQty.gt(0)) {
@@ -274,18 +305,31 @@ export class MarginFiScanner implements IProtocolScanner {
           valueUsd,
         });
         totalDebtUsd = totalDebtUsd.plus(valueUsd);
+
+        try {
+          const lw = bank.config.liabilityWeightMaint;
+          weightedDebtUsd = weightedDebtUsd.plus(
+            valueUsd.times(lw && lw.gt(0) ? lw : 1)
+          );
+        } catch {
+          weightedDebtUsd = weightedDebtUsd.plus(valueUsd);
+        }
       }
     }
 
     if (debt.length === 0) return null;
+    if (hasUnknownBanks) return null;
 
-    const healthFactor = totalDebtUsd.gt(0)
-      ? totalCollateralUsd.div(totalDebtUsd)
+    const healthFactor = weightedDebtUsd.gt(0)
+      ? weightedCollateralUsd.div(weightedDebtUsd)
       : new BigNumber(999);
 
     if (log.isDebugEnabled()) {
+      const rawHf = totalDebtUsd.gt(0)
+        ? totalCollateralUsd.div(totalDebtUsd).toFixed(4)
+        : "inf";
       log.debug(
-        `[position] ${mfiAccount.address.toBase58().slice(0, 8)}... HF=${healthFactor.toFixed(4)}`
+        `[position] ${mfiAccount.address.toBase58().slice(0, 8)}... rawHF=${rawHf} maintHF=${healthFactor.toFixed(4)}`
       );
       for (const a of collateral) {
         log.debug(
@@ -298,7 +342,7 @@ export class MarginFiScanner implements IProtocolScanner {
         );
       }
       log.debug(
-        `  totalCollateral=$${totalCollateralUsd.toFixed(2)}  totalDebt=$${totalDebtUsd.toFixed(2)}`
+        `  rawCol=$${totalCollateralUsd.toFixed(2)} weightCol=$${weightedCollateralUsd.toFixed(2)}  rawDebt=$${totalDebtUsd.toFixed(2)} weightDebt=$${weightedDebtUsd.toFixed(2)}`
       );
     }
 
@@ -316,6 +360,18 @@ export class MarginFiScanner implements IProtocolScanner {
     };
   }
 
+  private hasDeprecatedBankRefs(data: Buffer): boolean {
+    for (let i = 0; i < RAW_MAX_BALANCES; i++) {
+      const off = RAW_BALANCE_START + i * RAW_BALANCE_STRIDE + RAW_BANK_KEY_OFF;
+      if (off + 32 > data.length) break;
+      const slice = data.subarray(off, off + 32);
+      if (slice.every((b) => b === 0)) continue;
+      const key = new PublicKey(slice).toBase58();
+      if (!this.bankMap.has(key)) return true;
+    }
+    return false;
+  }
+
   async parseOneAccount(
     address: PublicKey,
     data: Buffer,
@@ -323,6 +379,7 @@ export class MarginFiScanner implements IProtocolScanner {
   ): Promise<Position | null> {
     try {
       await this.loadBanks(connection);
+      if (this.hasDeprecatedBankRefs(data)) return null;
       const rawSnake = CODER.accounts.decode("MarginfiAccount", data);
       const rawCamel = snakeToCamel(rawSnake);
       const mfiAccount = MarginfiAccount.fromAccountParsed(address, rawCamel);

@@ -6,14 +6,24 @@ import { IProtocolScanner } from "./protocol-scanner";
 import { PROTOCOL_CONFIGS, TOKEN_MINTS } from "../config/constants";
 import { createModuleLogger } from "../utils/logger";
 import { getTokenPriceUsd } from "../utils/price-feed";
+import {
+  refreshScopePrices,
+  getScopePrice,
+  isScopeCacheReady,
+} from "../utils/scope-feed";
 
 const log = createModuleLogger("KAMINO");
 
 const PROGRAM_ID = PROTOCOL_CONFIGS[Protocol.KAMINO].programId;
 const MAIN_MARKET = new PublicKey("7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF");
+const MARKETS: PublicKey[] = [
+  MAIN_MARKET,
+  // Secondary market shown in Kamino docs examples
+  new PublicKey("DxXdAyU3kCjnyggvHmY5nAwg5cRbbmdyX3npfDMjjMek"),
+];
 const SF_DIVISOR = new BigNumber("1000000000000000000");
 
-const MAX_ACCOUNTS = 500;
+const MAX_ACCOUNTS = 8000;
 const BATCH_SIZE = 100;
 
 const OBLIGATION_DISCRIMINATOR = createHash("sha256")
@@ -56,14 +66,21 @@ const DEP = { RESERVE: 0, AMOUNT: 32, MARKET_VALUE_SF: 40 } as const;
 //   borrowed_amount_sf(16) market_value_sf(16) borrow_factor_adj_sf(16) padding2(64)
 const BOR = { RESERVE: 0, BORROWED_SF: 88, MARKET_VALUE_SF: 104 } as const;
 
-// Reserve layout for mint resolution — verified empirically:
+// Reserve layout offsets — verified empirically:
 //   discriminator(8) tag(8) last_update(16) lending_market(32) farm_coll(32) farm_debt(32)
 //   liquidity.mint(32) @ offset 128
+//   liquidity.mint_decimals(u64) @ offset 272
+//   scope_configuration.price_chain[0](u16) @ offset 5144
 const RES_MINT_OFFSET = 128;
+const RES_DECIMALS_OFFSET = 272;
+const RES_SCOPE_CHAIN_OFFSET = 5144;
+const RES_MIN_DATA_FOR_SCOPE = 5146;
 
 interface ReserveMeta {
   address: PublicKey;
   mint: PublicKey;
+  mintDecimals: number;
+  scopeChainId: number;
 }
 
 function readU128LE(buf: Buffer, offset: number): BigNumber {
@@ -80,6 +97,9 @@ export class KaminoScanner implements IProtocolScanner {
   readonly protocol = Protocol.KAMINO;
   private reserveMap = new Map<string, ReserveMeta>();
   private reservesLoaded = false;
+  private cachedPubkeys: PublicKey[] = [];
+  private lastKeyFetchAt = 0;
+  private static KEY_CACHE_TTL_MS = 300_000;
 
   async fetchAllPositions(connection: Connection): Promise<Position[]> {
     return this.scanPositions(connection, Infinity);
@@ -90,6 +110,23 @@ export class KaminoScanner implements IProtocolScanner {
     maxHealthFactor: number
   ): Promise<Position[]> {
     return this.scanPositions(connection, maxHealthFactor);
+  }
+
+  async parseOneAccount(
+    address: PublicKey,
+    data: Buffer,
+    connection: Connection
+  ): Promise<Position | null> {
+    try {
+      if (data.length < OBL.UNHEALTHY_BORROW_SF + 16) return null;
+      const reserveSet = new Set<string>();
+      const raw = this.parseObligation(address, data, reserveSet);
+      if (!raw) return null;
+      await this.loadReserves(connection, [...reserveSet].map((s) => new PublicKey(s)));
+      return this.toPosition(raw);
+    } catch {
+      return null;
+    }
   }
 
   private async loadReserves(
@@ -109,12 +146,21 @@ export class KaminoScanner implements IProtocolScanner {
           const info = infos[j];
           if (!info || info.data.length < RES_MINT_OFFSET + 32) continue;
           try {
+            const d = info.data;
             const mint = new PublicKey(
-              info.data.subarray(RES_MINT_OFFSET, RES_MINT_OFFSET + 32)
+              d.subarray(RES_MINT_OFFSET, RES_MINT_OFFSET + 32)
             );
+            let mintDecimals = 6;
+            let scopeChainId = 65535;
+            if (d.length >= RES_MIN_DATA_FOR_SCOPE) {
+              mintDecimals = Number(d.readBigUInt64LE(RES_DECIMALS_OFFSET));
+              scopeChainId = d.readUInt16LE(RES_SCOPE_CHAIN_OFFSET);
+            }
             this.reserveMap.set(batch[j].toBase58(), {
               address: batch[j],
               mint,
+              mintDecimals,
+              scopeChainId,
             });
           } catch {
             // skip malformed reserve
@@ -138,23 +184,52 @@ export class KaminoScanner implements IProtocolScanner {
     const start = Date.now();
 
     try {
-      log.info("Fetching Kamino obligation keys...");
-      const stubs = await connection.getProgramAccounts(PROGRAM_ID, {
-        filters: [
-          {
-            memcmp: {
-              offset: 0,
-              bytes: OBLIGATION_DISCRIMINATOR.toString("base64"),
-              encoding: "base64",
-            },
-          },
-          { memcmp: { offset: OBL.LENDING_MARKET, bytes: MAIN_MARKET.toBase58() } },
-        ],
-        dataSlice: { offset: 0, length: 0 },
-      });
+      await refreshScopePrices(connection);
 
-      let pubkeys = stubs.map((s) => s.pubkey);
-      log.info(`Found ${pubkeys.length} obligations (${Date.now() - start}ms)`);
+      const now = Date.now();
+      if (this.cachedPubkeys.length === 0 || now - this.lastKeyFetchAt >= KaminoScanner.KEY_CACHE_TTL_MS) {
+        log.info(`Fetching Kamino obligation keys across ${MARKETS.length} market(s)...`);
+
+        const stubResults = await Promise.allSettled(
+          MARKETS.map(async (market) => {
+            const stubs = await connection.getProgramAccounts(PROGRAM_ID, {
+              filters: [
+                {
+                  memcmp: {
+                    offset: 0,
+                    bytes: OBLIGATION_DISCRIMINATOR.toString("base64"),
+                    encoding: "base64",
+                  },
+                },
+                { memcmp: { offset: OBL.LENDING_MARKET, bytes: market.toBase58() } },
+              ],
+              dataSlice: { offset: 0, length: 0 },
+            });
+            return { market, pubkeys: stubs.map((s) => s.pubkey) };
+          })
+        );
+
+        const allPubkeys: PublicKey[] = [];
+        for (const r of stubResults) {
+          if (r.status === "fulfilled") {
+            const { market, pubkeys } = r.value;
+            log.info(
+              `Market ${market.toBase58().slice(0, 8)}...: ${pubkeys.length} obligations`
+            );
+            allPubkeys.push(...pubkeys);
+          } else {
+            log.warn(`Kamino market scan failed: ${r.reason}`);
+          }
+        }
+
+        this.cachedPubkeys = allPubkeys;
+        this.lastKeyFetchAt = Date.now();
+        log.info(`Key cache refreshed: ${this.cachedPubkeys.length} obligations (${Date.now() - start}ms)`);
+      } else {
+        log.info(`Using cached keys: ${this.cachedPubkeys.length} obligations`);
+      }
+
+      let pubkeys = [...this.cachedPubkeys];
 
       if (pubkeys.length === 0) return [];
 
@@ -214,11 +289,23 @@ export class KaminoScanner implements IProtocolScanner {
       if (!Number.isFinite(maxHealthFactor)) return positions;
 
       const threshold = new BigNumber(maxHealthFactor);
-      const results = positions.filter((p) => p.healthFactor.lte(threshold));
+      let candidates = positions.filter((p) => p.healthFactor.lte(threshold));
+
+      if (isScopeCacheReady() && candidates.length > 0) {
+        const before = candidates.length;
+        candidates = candidates.filter((p) => this.passesScopeCheck(p));
+        const filtered = before - candidates.length;
+        if (filtered > 0) {
+          log.info(
+            `Scope oracle filter: removed ${filtered} false positives (${candidates.length} remain)`
+          );
+        }
+      }
+
       log.info(
-        `${results.length} liquidatable (HF ≤ ${maxHealthFactor}) out of ${positions.length} — ${Date.now() - start}ms`
+        `${candidates.length} liquidatable (HF ≤ ${maxHealthFactor}) out of ${positions.length} — ${Date.now() - start}ms`
       );
-      return results;
+      return candidates;
     } catch (err) {
       log.error(`Kamino scan failed: ${err}`);
       return [];
@@ -288,9 +375,11 @@ export class KaminoScanner implements IProtocolScanner {
       const meta = this.reserveMap.get(dep.reserve.toBase58());
       const mint = meta?.mint ?? dep.reserve;
       const symbol = this.mintToSymbol(mint) || "UNKNOWN";
-      const priceUsd = await getTokenPriceUsd(mint);
+      const priceUsd = this.getScopePriceForReserve(dep.reserve) ?? await getTokenPriceUsd(mint);
       const amount = priceUsd.gt(0) ? dep.valueUsd.div(priceUsd) : dep.rawAmount;
-      collateral.push({ mint, symbol, amount, decimals: 6, priceUsd, valueUsd: dep.valueUsd });
+      if (priceUsd.gt(0)) {
+        collateral.push({ mint, symbol, amount, decimals: meta?.mintDecimals ?? 6, priceUsd, valueUsd: dep.valueUsd });
+      }
     }
 
     const debt: AssetAmount[] = [];
@@ -298,9 +387,11 @@ export class KaminoScanner implements IProtocolScanner {
       const meta = this.reserveMap.get(bor.reserve.toBase58());
       const mint = meta?.mint ?? bor.reserve;
       const symbol = this.mintToSymbol(mint) || "UNKNOWN";
-      const priceUsd = await getTokenPriceUsd(mint);
+      const priceUsd = this.getScopePriceForReserve(bor.reserve) ?? await getTokenPriceUsd(mint);
       const amount = priceUsd.gt(0) ? bor.valueUsd.div(priceUsd) : bor.rawAmount;
-      debt.push({ mint, symbol, amount, decimals: 6, priceUsd, valueUsd: bor.valueUsd });
+      if (priceUsd.gt(0)) {
+        debt.push({ mint, symbol, amount, decimals: meta?.mintDecimals ?? 6, priceUsd, valueUsd: bor.valueUsd });
+      }
     }
 
     if (debt.length === 0 || collateral.length === 0) return null;
@@ -317,6 +408,102 @@ export class KaminoScanner implements IProtocolScanner {
       totalDebtUsd: raw.totalDebtUsd,
       lastUpdated: Date.now(),
     };
+  }
+
+  /**
+   * Filters out positions where Scope-adjusted collateral/debt ratio
+   * indicates the obligation is healthy. Uses current Scope oracle prices
+   * compared to the stale prices embedded in the on-chain obligation data.
+   */
+  private passesScopeCheck(pos: Position): boolean {
+    let adjustedCollateral = new BigNumber(0);
+    let adjustedDebt = new BigNumber(0);
+    let scopeCoverage = 0;
+    let totalEntries = 0;
+
+    for (const dep of pos.collateral) {
+      totalEntries++;
+      const reserveKey = this.findReserveForMint(dep.mint);
+      if (!reserveKey) {
+        adjustedCollateral = adjustedCollateral.plus(dep.valueUsd);
+        continue;
+      }
+      const meta = this.reserveMap.get(reserveKey);
+      if (!meta || meta.scopeChainId === 65535) {
+        adjustedCollateral = adjustedCollateral.plus(dep.valueUsd);
+        continue;
+      }
+      const scopePrice = getScopePrice(meta.scopeChainId);
+      if (!scopePrice || scopePrice.lte(0)) {
+        adjustedCollateral = adjustedCollateral.plus(dep.valueUsd);
+        continue;
+      }
+
+      scopeCoverage++;
+      const divisor = new BigNumber(10).pow(meta.mintDecimals);
+      const rawAmountTokens = dep.amount;
+      if (rawAmountTokens.gt(0)) {
+        adjustedCollateral = adjustedCollateral.plus(rawAmountTokens.times(scopePrice));
+      } else {
+        adjustedCollateral = adjustedCollateral.plus(dep.valueUsd);
+      }
+    }
+
+    for (const bor of pos.debt) {
+      totalEntries++;
+      const reserveKey = this.findReserveForMint(bor.mint);
+      if (!reserveKey) {
+        adjustedDebt = adjustedDebt.plus(bor.valueUsd);
+        continue;
+      }
+      const meta = this.reserveMap.get(reserveKey);
+      if (!meta || meta.scopeChainId === 65535) {
+        adjustedDebt = adjustedDebt.plus(bor.valueUsd);
+        continue;
+      }
+      const scopePrice = getScopePrice(meta.scopeChainId);
+      if (!scopePrice || scopePrice.lte(0)) {
+        adjustedDebt = adjustedDebt.plus(bor.valueUsd);
+        continue;
+      }
+
+      scopeCoverage++;
+      const rawAmountTokens = bor.amount;
+      if (rawAmountTokens.gt(0)) {
+        adjustedDebt = adjustedDebt.plus(rawAmountTokens.times(scopePrice));
+      } else {
+        adjustedDebt = adjustedDebt.plus(bor.valueUsd);
+      }
+    }
+
+    if (scopeCoverage === 0 || adjustedDebt.isZero()) return true;
+
+    const ratio = adjustedCollateral.div(adjustedDebt);
+
+    if (ratio.gt(1.15)) {
+      log.debug(
+        `Scope filter SKIP ${pos.id.slice(0, 20)}... ` +
+          `staleHF=${pos.healthFactor.toFixed(4)} ` +
+          `scopeRatio=${ratio.toFixed(4)} (coll=$${adjustedCollateral.toFixed(2)} debt=$${adjustedDebt.toFixed(2)})`
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  private getScopePriceForReserve(reserve: PublicKey): BigNumber | null {
+    const meta = this.reserveMap.get(reserve.toBase58());
+    if (!meta || meta.scopeChainId === 65535) return null;
+    return getScopePrice(meta.scopeChainId);
+  }
+
+  private findReserveForMint(mint: PublicKey): string | null {
+    const mintStr = mint.toBase58();
+    for (const [key, meta] of this.reserveMap) {
+      if (meta.mint.toBase58() === mintStr) return key;
+    }
+    return null;
   }
 
   private mintToSymbol(mint: PublicKey): string | null {

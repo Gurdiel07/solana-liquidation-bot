@@ -1,5 +1,6 @@
 import {
   PublicKey,
+  SYSVAR_INSTRUCTIONS_PUBKEY,
   TransactionInstruction,
   AccountMeta,
 } from "@solana/web3.js";
@@ -53,7 +54,7 @@ export class FlashLoanBuilder {
   async buildFlashLoanLiquidation(
     opportunity: LiquidationOpportunity,
     ixOffset = 2
-  ): Promise<TransactionInstruction[]> {
+  ): Promise<{ instructions: TransactionInstruction[]; altAddresses: string[] }> {
     const account = this.liquidator.liquidatorAccountKey;
     if (!account) {
       throw new Error("No liquidator MarginFi account configured");
@@ -129,6 +130,7 @@ export class FlashLoanBuilder {
 
     const ixs: TransactionInstruction[] = [];
     const walletPk = this.liquidator.walletKeypair.publicKey;
+    let altAddresses: string[] = [];
 
     // 1. StartFlashloan (placeholder end_index, patched below)
     const startIx = this.buildStartFlashloanIx(account, walletPk, 0);
@@ -165,15 +167,17 @@ export class FlashLoanBuilder {
 
     // 4. Jupiter swap (collateral → debt token) — required unless same mint
     if (!collateralToReceive.mint.equals(debtToRepay.mint)) {
-      const swapIxs = await this.liquidator.buildJupiterSwapIxs(
+      const swapResult = await this.liquidator.buildJupiterSwapIxs(
         collateralToReceive.mint,
         debtToRepay.mint,
         assetRawBn.toFixed(0),
-        DEFAULT_SLIPPAGE_BPS
+        DEFAULT_SLIPPAGE_BPS,
+        { maxAccounts: 15, onlyDirectRoutes: true }
       );
-      ixs.push(...swapIxs);
+      ixs.push(...swapResult.instructions);
+      altAddresses = swapResult.altAddresses;
       log.info(
-        `Jupiter swap attached: ${collateralToReceive.symbol} → ${debtToRepay.symbol}`
+        `Jupiter swap attached: ${collateralToReceive.symbol} → ${debtToRepay.symbol} (${altAddresses.length} ALTs)`
       );
     } else {
       log.info("Collateral = debt token — no swap needed");
@@ -201,9 +205,149 @@ export class FlashLoanBuilder {
     startIx.data.writeBigUInt64LE(endIndex, 8);
 
     log.info(
-      `Flash loan TX built: ${ixs.length} IXs, end_index=${endIndex}`
+      `Flash loan TX built: ${ixs.length} IXs, end_index=${endIndex}, ${altAddresses.length} ALTs`
     );
-    return ixs;
+    return { instructions: ixs, altAddresses };
+  }
+
+  /**
+   * Build a cross-protocol flash loan that wraps an external liquidation
+   * (Kamino/Solend) inside a MarginFi flash loan:
+   *   1. StartFlashloan
+   *   2. Withdraw debt token from MarginFi → wallet ATA
+   *   3. External liquidation IXs (consumes debt, produces collateral)
+   *   4. Jupiter swap (collateral → debt token, if different)
+   *   5. Repay debt token → MarginFi
+   *   6. EndFlashloan
+   */
+  async buildCrossProtocolFlashLoan(params: {
+    debtMint: PublicKey;
+    debtAmount: BigNumber;
+    debtDecimals: number;
+    debtSymbol: string;
+    collateralMint: PublicKey;
+    collateralAmount: BigNumber;
+    collateralDecimals: number;
+    collateralSymbol: string;
+    externalLiquidationIxs: TransactionInstruction[];
+    ixOffset?: number;
+  }): Promise<{ instructions: TransactionInstruction[]; altAddresses: string[] }> {
+    const {
+      debtMint,
+      debtAmount,
+      debtDecimals,
+      debtSymbol,
+      collateralMint,
+      collateralAmount,
+      collateralDecimals,
+      collateralSymbol,
+      externalLiquidationIxs,
+      ixOffset = 2,
+    } = params;
+
+    const account = this.liquidator.liquidatorAccountKey;
+    if (!account) {
+      throw new Error("No liquidator MarginFi account configured");
+    }
+
+    log.info(
+      `Building cross-protocol flash loan: withdraw ${debtAmount.toFixed(4)} ${debtSymbol} → ` +
+        `external liquidation → swap ${collateralSymbol}→${debtSymbol} → repay`
+    );
+
+    const debtBank = await this.liquidator.resolveBankForMint(debtMint);
+    if (!debtBank) {
+      throw new Error(
+        `MarginFi bank not found for debt mint ${debtMint.toBase58().slice(0, 8)}...`
+      );
+    }
+
+    const debtRawBn = debtAmount
+      .times(new BigNumber(10).pow(debtDecimals))
+      .times(1.005)
+      .integerValue(BigNumber.ROUND_UP);
+    if (debtRawBn.lte(0)) {
+      throw new Error(
+        `Debt amount must be > 0 (raw=${debtRawBn.toFixed(0)}, human=${debtAmount.toFixed(8)})`
+      );
+    }
+    const debtRawAmount = BigInt(debtRawBn.toFixed(0));
+
+    const collateralRawBn = collateralAmount
+      .times(new BigNumber(10).pow(collateralDecimals))
+      .integerValue(BigNumber.ROUND_DOWN);
+
+    log.info(
+      `Debt: ${debtAmount.toFixed(6)} ${debtSymbol} → ${debtRawBn.toFixed(0)} raw (+0.5% buffer) | ` +
+        `Collateral: ${collateralAmount.toFixed(6)} ${collateralSymbol} → ${collateralRawBn.toFixed(0)} raw`
+    );
+
+    // Only include the debt bank in observation accounts to minimize TX size.
+    // Cross-protocol flash loans only touch one bank (borrow + repay same token).
+    const debtBankOnly = [debtBank.address];
+    const obsAccounts = await this.liquidator.buildObservationMetas(debtBankOnly);
+
+    const ixs: TransactionInstruction[] = [];
+    const walletPk = this.liquidator.walletKeypair.publicKey;
+    let altAddresses: string[] = [];
+
+    // 1. StartFlashloan (placeholder end_index, patched below)
+    const startIx = this.buildStartFlashloanIx(account, walletPk, 0);
+    ixs.push(startIx);
+
+    // 2. Borrow debt token to wallet ATA (not withdraw — account has no deposit)
+    const debtAta = getAssociatedTokenAddressSync(debtMint, walletPk);
+    ixs.push(
+      this.liquidator.buildBorrowIx({
+        bank: debtBank,
+        amount: debtRawAmount,
+        destinationAta: debtAta,
+        observationAccounts: obsAccounts,
+      })
+    );
+
+    // 3. External liquidation instructions (Kamino/Solend)
+    ixs.push(...externalLiquidationIxs);
+
+    // 4. Jupiter swap (collateral → debt token) if they differ
+    if (!collateralMint.equals(debtMint)) {
+      const swapResult = await this.liquidator.buildJupiterSwapIxs(
+        collateralMint,
+        debtMint,
+        collateralRawBn.toFixed(0),
+        DEFAULT_SLIPPAGE_BPS,
+        { maxAccounts: 20, onlyDirectRoutes: true }
+      );
+      ixs.push(...swapResult.instructions);
+      altAddresses = swapResult.altAddresses;
+      log.info(
+        `Jupiter swap attached: ${collateralSymbol} → ${debtSymbol} (${altAddresses.length} ALTs)`
+      );
+    } else {
+      log.info("Collateral = debt token — no swap needed");
+    }
+
+    // 5. Repay debt
+    ixs.push(
+      this.buildRepayIx({
+        bank: debtBank,
+        amount: debtRawAmount,
+        sourceAta: debtAta,
+        observationAccounts: obsAccounts,
+      })
+    );
+
+    // 6. EndFlashloan
+    ixs.push(this.buildEndFlashloanIx(account, walletPk, obsAccounts));
+
+    // Patch StartFlashloan end_index
+    const endIndex = BigInt(ixOffset + ixs.length - 1);
+    startIx.data.writeBigUInt64LE(endIndex, 8);
+
+    log.info(
+      `Cross-protocol flash loan TX built: ${ixs.length} IXs, end_index=${endIndex}`
+    );
+    return { instructions: ixs, altAddresses };
   }
 
   // ── Flash-loan-specific instruction builders ──
@@ -222,6 +366,7 @@ export class FlashLoanBuilder {
       keys: [
         { pubkey: marginfiAccount, isSigner: false, isWritable: true },
         { pubkey: signer, isSigner: true, isWritable: false },
+        { pubkey: SYSVAR_INSTRUCTIONS_PUBKEY, isSigner: false, isWritable: false },
       ],
       data,
     });

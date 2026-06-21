@@ -119,7 +119,8 @@ interface CachedPrice {
 
 let connection: PriceServiceConnection | null = null;
 const priceCache = new Map<string, CachedPrice>();
-const warnedMints = new Set<string>();
+const warnedMints = new Map<string, number>(); // mint -> lastWarnAt
+const WARN_TTL_MS = 30 * 60_000;
 
 // ─── Public API ───
 
@@ -193,8 +194,10 @@ export async function getTokenPriceUsd(mint: PublicKey): Promise<BigNumber> {
 
   const feedId = PYTH_FEED_IDS[mintStr];
   if (!feedId) {
-    if (!warnedMints.has(mintStr)) {
-      warnedMints.add(mintStr);
+    const lastWarnAt = warnedMints.get(mintStr) ?? 0;
+    const now = Date.now();
+    if (now - lastWarnAt > WARN_TTL_MS) {
+      warnedMints.set(mintStr, now);
       log.warn(`No Pyth feed configured for mint ${mintStr}`);
     }
     return new BigNumber(0);
@@ -257,5 +260,6 @@ export function shutdownPriceFeed(): void {
   connection?.closeWebSocket();
   connection = null;
   priceCache.clear();
+  warnedMints.clear();
   log.info("Pyth price feed shut down");
 }

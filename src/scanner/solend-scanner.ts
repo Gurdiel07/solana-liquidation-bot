@@ -12,7 +12,7 @@ const PROGRAM_ID = PROTOCOL_CONFIGS[Protocol.SOLEND].programId;
 const MAIN_MARKET = new PublicKey("4UpD2fh7xH3VP9QQaXtsS1YY3bxzWhtfpks7FatyKvdY");
 const WAD = new BigNumber("1000000000000000000");
 
-const MAX_ACCOUNTS = 500;
+const MAX_ACCOUNTS = 4000;
 const BATCH_SIZE = 100;
 const OBLIGATION_DATA_SIZE = 1300;
 
@@ -95,6 +95,9 @@ export class SolendScanner implements IProtocolScanner {
   readonly protocol = Protocol.SOLEND;
   private reserveMap = new Map<string, SolendReserveMeta>();
   private reservesLoaded = false;
+  private cachedPubkeys: PublicKey[] = [];
+  private lastKeyFetchAt = 0;
+  private static KEY_CACHE_TTL_MS = 300_000;
 
   async fetchAllPositions(connection: Connection): Promise<Position[]> {
     return this.scanPositions(connection, Infinity);
@@ -105,6 +108,23 @@ export class SolendScanner implements IProtocolScanner {
     maxHealthFactor: number
   ): Promise<Position[]> {
     return this.scanPositions(connection, maxHealthFactor);
+  }
+
+  async parseOneAccount(
+    address: PublicKey,
+    data: Buffer,
+    connection: Connection
+  ): Promise<Position | null> {
+    try {
+      if (data.length < OBL.DATA_FLAT) return null;
+      const reserveSet = new Set<string>();
+      const raw = this.parseObligation(address, data, reserveSet);
+      if (!raw) return null;
+      await this.loadReserves(connection, [...reserveSet].map((s) => new PublicKey(s)));
+      return this.toPosition(raw);
+    } catch {
+      return null;
+    }
   }
 
   getReserveMap(): ReadonlyMap<string, SolendReserveMeta> {
@@ -185,17 +205,25 @@ export class SolendScanner implements IProtocolScanner {
     const start = Date.now();
 
     try {
-      log.info("Fetching Solend obligation keys...");
-      const stubs = await connection.getProgramAccounts(PROGRAM_ID, {
-        filters: [
-          { dataSize: OBLIGATION_DATA_SIZE },
-          { memcmp: { offset: OBL.LENDING_MARKET, bytes: MAIN_MARKET.toBase58() } },
-        ],
-        dataSlice: { offset: 0, length: 0 },
-      });
+      const now = Date.now();
+      if (this.cachedPubkeys.length === 0 || now - this.lastKeyFetchAt >= SolendScanner.KEY_CACHE_TTL_MS) {
+        log.info("Fetching Solend obligation keys...");
+        const stubs = await connection.getProgramAccounts(PROGRAM_ID, {
+          filters: [
+            { dataSize: OBLIGATION_DATA_SIZE },
+            { memcmp: { offset: OBL.LENDING_MARKET, bytes: MAIN_MARKET.toBase58() } },
+          ],
+          dataSlice: { offset: 0, length: 0 },
+        });
 
-      let pubkeys = stubs.map((s) => s.pubkey);
-      log.info(`Found ${pubkeys.length} obligations (${Date.now() - start}ms)`);
+        this.cachedPubkeys = stubs.map((s) => s.pubkey);
+        this.lastKeyFetchAt = Date.now();
+        log.info(`Key cache refreshed: ${this.cachedPubkeys.length} obligations (${Date.now() - start}ms)`);
+      } else {
+        log.info(`Using cached keys: ${this.cachedPubkeys.length} obligations`);
+      }
+
+      let pubkeys = [...this.cachedPubkeys];
 
       if (pubkeys.length === 0) return [];
 
@@ -282,6 +310,9 @@ export class SolendScanner implements IProtocolScanner {
     const totalDebtUsd = borrowedValue.div(WAD);
     if (totalCollateralUsd.lt(0.01) && totalDebtUsd.lt(0.01)) return null;
 
+    const MAX_SANE = new BigNumber("500000000");
+    if (totalDebtUsd.gt(MAX_SANE) || totalCollateralUsd.gt(MAX_SANE)) return null;
+
     const healthFactor = borrowedValue.gt(0)
       ? unhealthyBorrow.div(borrowedValue)
       : new BigNumber(999);
@@ -346,7 +377,9 @@ export class SolendScanner implements IProtocolScanner {
       const amount = priceUsd.gt(0)
         ? dep.valueUsd.div(priceUsd)
         : dep.amount.div(new BigNumber(10).pow(decimals));
-      collateral.push({ mint, symbol, amount, decimals, priceUsd, valueUsd: dep.valueUsd });
+      if (priceUsd.gt(0)) {
+        collateral.push({ mint, symbol, amount, decimals, priceUsd, valueUsd: dep.valueUsd });
+      }
     }
 
     for (const bor of raw.borrows) {
@@ -358,29 +391,9 @@ export class SolendScanner implements IProtocolScanner {
       const amount = priceUsd.gt(0)
         ? bor.valueUsd.div(priceUsd)
         : bor.amountWads.div(WAD);
-      debt.push({ mint, symbol, amount, decimals, priceUsd, valueUsd: bor.valueUsd });
-    }
-
-    // Fall back to synthetic entries from aggregate USD values when per-entry parsing fails
-    if (collateral.length === 0 && raw.totalCollateralUsd.gt(0)) {
-      collateral = [{
-        mint: PublicKey.default,
-        symbol: "SOLEND_COLLATERAL",
-        amount: raw.totalCollateralUsd,
-        decimals: 6,
-        priceUsd: new BigNumber(1),
-        valueUsd: raw.totalCollateralUsd,
-      }];
-    }
-    if (debt.length === 0 && raw.totalDebtUsd.gt(0)) {
-      debt = [{
-        mint: PublicKey.default,
-        symbol: "SOLEND_DEBT",
-        amount: raw.totalDebtUsd,
-        decimals: 6,
-        priceUsd: new BigNumber(1),
-        valueUsd: raw.totalDebtUsd,
-      }];
+      if (priceUsd.gt(0)) {
+        debt.push({ mint, symbol, amount, decimals, priceUsd, valueUsd: bor.valueUsd });
+      }
     }
 
     if (debt.length === 0 || collateral.length === 0) return null;

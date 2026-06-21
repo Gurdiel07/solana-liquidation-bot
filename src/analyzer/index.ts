@@ -40,14 +40,31 @@ export class Analyzer {
   private evaluatePosition(position: Position): LiquidationOpportunity | null {
     if (position.healthFactor.gte(1)) return null;
     if (position.debt.length === 0 || position.collateral.length === 0) return null;
-    // Filter positions where collateral has no price data — can't liquidate profitably
     if (position.totalCollateralUsd.lt(0.01)) return null;
+
+    // Reject positions with broken mint addresses (system program, all-zeros)
+    const SYSTEM_PROGRAM = "11111111111111111111111111111111";
+    const hasInvalidMint = [...position.debt, ...position.collateral].some(
+      (a) => {
+        const m = a.mint.toBase58();
+        return m === SYSTEM_PROGRAM || m.startsWith("11111111");
+      }
+    );
+    if (hasInvalidMint) return null;
+
+    // Reject positions with clearly broken data (unpriced-token overflow)
+    const MAX_SANE_USD = new BigNumber(500_000_000);
+    if (position.totalDebtUsd.gt(MAX_SANE_USD) || position.totalCollateralUsd.gt(MAX_SANE_USD)) {
+      return null;
+    }
 
     const protocolConfig = PROTOCOL_CONFIGS[position.protocol];
     const bonusPct = protocolConfig.liquidationBonusBps / 10000;
 
-    // Take the largest debt asset to repay
-    const debtToRepay = position.debt.reduce((max, d) =>
+    // Take the largest SANE debt asset to repay (skip overflow entries)
+    const saneDebts = position.debt.filter((d) => d.valueUsd.lt(MAX_SANE_USD));
+    if (saneDebts.length === 0) return null;
+    const debtToRepay = saneDebts.reduce((max, d) =>
       d.valueUsd.gt(max.valueUsd) ? d : max
     );
 
@@ -55,6 +72,11 @@ export class Analyzer {
     const collateralToReceive = position.collateral.reduce((max, c) =>
       c.valueUsd.gt(max.valueUsd) ? c : max
     );
+
+    // Skip unpriced key assets — prevents false positives and wasted execution.
+    if (debtToRepay.priceUsd.lte(0) || collateralToReceive.priceUsd.lte(0)) {
+      return null;
+    }
 
     // Cap repayable amount by available collateral — can't seize more than exists
     const maxRepayable = BigNumber.min(

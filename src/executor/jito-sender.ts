@@ -4,14 +4,21 @@ import {
   PublicKey,
   SystemProgram,
   Transaction,
+  VersionedTransaction,
 } from "@solana/web3.js";
 import bs58 from "bs58";
 import { createModuleLogger } from "../utils/logger";
 
 const log = createModuleLogger("JITO");
 
-const DEFAULT_JITO_API =
-  "https://mainnet.block-engine.jito.wtf/api/v1/bundles";
+const JITO_ENDPOINTS = [
+  "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles",
+  "https://amsterdam.mainnet.block-engine.jito.wtf/api/v1/bundles",
+  "https://mainnet.block-engine.jito.wtf/api/v1/bundles",
+  "https://ny.mainnet.block-engine.jito.wtf/api/v1/bundles",
+];
+
+const DEFAULT_JITO_API = JITO_ENDPOINTS[0];
 
 const JITO_TIP_ACCOUNTS: PublicKey[] = [
   "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
@@ -42,13 +49,18 @@ export interface BundleStatusResult {
 
 export class JitoSender {
   private apiUrl: string;
+  private lastSendAt = 0;
+  private static MIN_SEND_INTERVAL_MS = 2_000;
 
   constructor(
     private connection: Connection,
     private wallet: Keypair,
     apiUrl?: string
   ) {
-    this.apiUrl = apiUrl ?? DEFAULT_JITO_API;
+    const base = apiUrl ?? DEFAULT_JITO_API;
+    this.apiUrl = base.endsWith("/api/v1/bundles")
+      ? base
+      : `${base.replace(/\/+$/, "")}/api/v1/bundles`;
     log.info(`Jito Block Engine: ${this.apiUrl}`);
   }
 
@@ -59,15 +71,21 @@ export class JitoSender {
    * @returns The bundle ID assigned by the block engine.
    */
   async sendBundle(
-    signedTx: Transaction,
-    tipLamports: number
+    signedTx: Transaction | VersionedTransaction,
+    tipLamports: number,
+    recentBlockhash?: string
   ): Promise<string> {
+    const elapsed = Date.now() - this.lastSendAt;
+    if (elapsed < JitoSender.MIN_SEND_INTERVAL_MS) {
+      await sleep(JitoSender.MIN_SEND_INTERVAL_MS - elapsed);
+    }
+    this.lastSendAt = Date.now();
+
     const tipAccount =
       JITO_TIP_ACCOUNTS[
         Math.floor(Math.random() * JITO_TIP_ACCOUNTS.length)
       ];
 
-    // Build & sign tip transaction
     const tipTx = new Transaction().add(
       SystemProgram.transfer({
         fromPubkey: this.wallet.publicKey,
@@ -75,9 +93,8 @@ export class JitoSender {
         lamports: tipLamports,
       })
     );
-    const { blockhash } = await this.connection.getLatestBlockhash(
-      "confirmed"
-    );
+    const blockhash = recentBlockhash
+      ?? (await this.connection.getLatestBlockhash("confirmed")).blockhash;
     tipTx.recentBlockhash = blockhash;
     tipTx.feePayer = this.wallet.publicKey;
     tipTx.sign(this.wallet);
@@ -91,36 +108,62 @@ export class JitoSender {
         `(${(tipLamports / 1e9).toFixed(6)} SOL) → ${tipAccount.toBase58().slice(0, 8)}...`
     );
 
-    const res = await fetch(this.apiUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "sendBundle",
-        params: [[mainB58, tipB58]],
-      }),
+    const payload = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "sendBundle",
+      params: [[mainB58, tipB58]],
     });
 
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Jito API ${res.status}: ${text}`);
+    const endpoints = [this.apiUrl, ...JITO_ENDPOINTS.filter((e) => e !== this.apiUrl)];
+
+    const results = await Promise.allSettled(
+      endpoints.map(async (endpoint) => {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payload,
+        });
+
+        if (res.status === 429) {
+          throw new Error(`429 rate-limited at ${new URL(endpoint).hostname}`);
+        }
+
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(`Jito API ${res.status}: ${text}`);
+        }
+
+        const data = (await res.json()) as {
+          result?: string;
+          error?: { message: string };
+        };
+
+        if (data.error) {
+          throw new Error(
+            `Jito bundle rejected: ${data.error.message ?? JSON.stringify(data.error)}`
+          );
+        }
+
+        return { bundleId: data.result!, hostname: new URL(endpoint).hostname };
+      })
+    );
+
+    for (const r of results) {
+      if (r.status === "fulfilled") {
+        log.info(`Bundle sent via ${r.value.hostname}: ${r.value.bundleId}`);
+        return r.value.bundleId;
+      }
     }
 
-    const data = (await res.json()) as {
-      result?: string;
-      error?: { message: string };
-    };
-
-    if (data.error) {
-      throw new Error(
-        `Jito bundle rejected: ${data.error.message ?? JSON.stringify(data.error)}`
-      );
+    const errors = results
+      .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+      .map((r) => r.reason?.message || String(r.reason));
+    const rateErrors = errors.filter((e) => e.includes("429"));
+    if (rateErrors.length === errors.length) {
+      throw new Error(`All Jito endpoints rate-limited: ${rateErrors[0]}`);
     }
-
-    const bundleId = data.result!;
-    log.info(`Bundle sent: ${bundleId}`);
-    return bundleId;
+    throw new Error(`All Jito endpoints failed: ${errors[0]}`);
   }
 
   /**

@@ -32,8 +32,8 @@ const DEFAULT_MARGINFI_GROUP = MARGINFI_PRODUCTION_CONFIG.groupPk;
 
 const BANK_CODER = new BorshCoder(MARGINFI_IDL);
 
-const JUPITER_QUOTE_URL = "https://quote-api.jup.ag/v6/quote";
-const JUPITER_SWAP_IX_URL = "https://quote-api.jup.ag/v6/swap-instructions";
+const JUPITER_QUOTE_URL = "https://api.jup.ag/swap/v1/quote";
+const JUPITER_SWAP_IX_URL = "https://api.jup.ag/swap/v1/swap-instructions";
 const DEFAULT_SLIPPAGE_BPS = 50; // 0.5%
 
 // ─── PDA Seeds (from marginfi-v2 constants.rs) ───
@@ -74,6 +74,7 @@ function anchorAccountDiscriminator(accountName: string): Buffer {
 
 const IX_LIQUIDATE = anchorDiscriminator("lending_account_liquidate");
 const IX_WITHDRAW = anchorDiscriminator("lending_account_withdraw");
+const IX_BORROW = anchorDiscriminator("lending_account_borrow");
 const BANK_DISCRIMINATOR = anchorAccountDiscriminator("Bank");
 
 // ─── Types ───
@@ -86,6 +87,7 @@ export interface BankMeta {
   liquidityVault: PublicKey;
   liquidityVaultAuthority: PublicKey;
   insuranceVault: PublicKey;
+  assetTag: number; // 0=DEFAULT, 1=SOL, 2=STAKED, 3=KAMINO, 4=DRIFT, 5=SOLEND
 }
 
 export interface MarginFiLiquidatorOptions {
@@ -207,8 +209,13 @@ export class MarginFiLiquidator {
         try {
           const meta = this.parseBankAccount(batch[j], info.data);
           if (meta && meta.group.toBase58() === this.marginfiGroup.toBase58()) {
-            this.mintToBankMeta.set(meta.mint.toBase58(), meta);
             this.addressToBankMeta.set(meta.address.toBase58(), meta);
+            const mintStr = meta.mint.toBase58();
+            const existing = this.mintToBankMeta.get(mintStr);
+            const isStandard = meta.assetTag <= 2;
+            if (!existing || (isStandard && existing.assetTag > 2)) {
+              this.mintToBankMeta.set(mintStr, meta);
+            }
           }
         } catch {
           // Skip malformed bank accounts
@@ -276,12 +283,19 @@ export class MarginFiLiquidator {
    */
   async buildLiquidationInstructions(
     opportunity: LiquidationOpportunity
-  ): Promise<TransactionInstruction[]> {
+  ): Promise<{ instructions: TransactionInstruction[]; altAddresses: string[] }> {
     if (!this.liquidatorAccount) {
       throw new Error(
         "Liquidator MarginFi account not configured. " +
           "Set LIQUIDATOR_MARGINFI_ACCOUNT env or call setLiquidatorAccount()."
       );
+    }
+
+    const valid = await this.validateBankReferences(
+      opportunity.position.accountAddress
+    );
+    if (!valid) {
+      throw new Error("Liquidatee account references invalid/deprecated banks");
     }
 
     const { position, debtToRepay, collateralToReceive } = opportunity;
@@ -375,16 +389,19 @@ export class MarginFiLiquidator {
 
     // --- 3. Jupiter swap (collateral → USDC) ---
 
+    let altAddresses: string[] = [];
+
     if (!collateralToReceive.mint.equals(USDC_MINT)) {
       try {
-        const swapIxs = await this.buildJupiterSwapIxs(
+        const swapResult = await this.buildJupiterSwapIxs(
           collateralToReceive.mint,
           USDC_MINT,
           assetAmountBn.toFixed(0),
           DEFAULT_SLIPPAGE_BPS
         );
-        instructions.push(...swapIxs);
-        log.info(`Jupiter swap attached: ${collateralToReceive.symbol} → USDC`);
+        instructions.push(...swapResult.instructions);
+        altAddresses = swapResult.altAddresses;
+        log.info(`Jupiter swap attached: ${collateralToReceive.symbol} → USDC (${altAddresses.length} ALTs)`);
       } catch (err) {
         log.warn(
           `Jupiter swap unavailable – returning liquidation-only IXs: ${err}`
@@ -395,7 +412,7 @@ export class MarginFiLiquidator {
     }
 
     log.info(`Instruction set ready: ${instructions.length} IXs`);
-    return instructions;
+    return { instructions, altAddresses };
   }
 
   /**
@@ -403,15 +420,39 @@ export class MarginFiLiquidator {
    * Delegates to FlashLoanBuilder for the atomic TX structure.
    * @param ixOffset Number of IXs prepended by the caller (e.g. 2 for compute budget)
    */
+  async validateBankReferences(
+    accountAddress: PublicKey
+  ): Promise<boolean> {
+    const bankKeys = await this.extractActiveBankKeys(accountAddress);
+    for (const bk of bankKeys) {
+      const meta = this.addressToBankMeta.get(bk.toBase58());
+      if (!meta || !meta.group.equals(this.marginfiGroup)) {
+        log.debug(
+          `Account ${accountAddress.toBase58().slice(0, 8)}... references ` +
+          `invalid bank ${bk.toBase58().slice(0, 8)}... — skipping liquidation`
+        );
+        return false;
+      }
+    }
+    return true;
+  }
+
   async buildFlashLoanLiquidationTx(
     opportunity: LiquidationOpportunity,
     ixOffset = 2
-  ): Promise<TransactionInstruction[]> {
+  ): Promise<{ instructions: TransactionInstruction[]; altAddresses: string[] }> {
     if (!this.liquidatorAccount) {
       throw new Error(
         "Liquidator MarginFi account not configured. " +
           "Set LIQUIDATOR_MARGINFI_ACCOUNT env or call setLiquidatorAccount()."
       );
+    }
+
+    const valid = await this.validateBankReferences(
+      opportunity.position.accountAddress
+    );
+    if (!valid) {
+      throw new Error("Liquidatee account references invalid/deprecated banks");
     }
 
     const { FlashLoanBuilder } = await import("./flash-loan-builder");
@@ -579,6 +620,49 @@ export class MarginFiLiquidator {
     });
   }
 
+  buildBorrowIx(params: {
+    bank: BankMeta;
+    amount: bigint;
+    destinationAta: PublicKey;
+    observationAccounts: AccountMeta[];
+  }): TransactionInstruction {
+    const { bank, amount, destinationAta, observationAccounts } = params;
+
+    const data = Buffer.alloc(16);
+    IX_BORROW.copy(data, 0);
+    data.writeBigUInt64LE(amount, 8);
+
+    const keys: AccountMeta[] = [
+      { pubkey: this.marginfiGroup, isSigner: false, isWritable: false },
+      {
+        pubkey: this.liquidatorAccount!,
+        isSigner: false,
+        isWritable: true,
+      },
+      { pubkey: this.wallet.publicKey, isSigner: true, isWritable: false },
+      { pubkey: bank.address, isSigner: false, isWritable: true },
+      { pubkey: destinationAta, isSigner: false, isWritable: true },
+      {
+        pubkey: bank.liquidityVaultAuthority,
+        isSigner: false,
+        isWritable: false,
+      },
+      { pubkey: bank.liquidityVault, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ];
+
+    const remaining: AccountMeta[] = [
+      { pubkey: bank.oracleKey, isSigner: false, isWritable: false },
+      ...observationAccounts,
+    ];
+
+    return new TransactionInstruction({
+      programId: MARGINFI_PROGRAM_ID,
+      keys: [...keys, ...remaining],
+      data,
+    });
+  }
+
   // ──────────────────────────────────────────────
   // Jupiter v6 integration
   // ──────────────────────────────────────────────
@@ -591,18 +675,29 @@ export class MarginFiLiquidator {
     inputMint: PublicKey,
     outputMint: PublicKey,
     amountRaw: string,
-    slippageBps: number
-  ): Promise<TransactionInstruction[]> {
-    // 1. Get quote
+    slippageBps: number,
+    options?: { maxAccounts?: number; onlyDirectRoutes?: boolean; swapMode?: "ExactIn" | "ExactOut" }
+  ): Promise<{ instructions: TransactionInstruction[]; altAddresses: string[] }> {
     const quoteParams = new URLSearchParams({
       inputMint: inputMint.toBase58(),
       outputMint: outputMint.toBase58(),
       amount: amountRaw,
       slippageBps: slippageBps.toString(),
-      onlyDirectRoutes: "false",
+      onlyDirectRoutes: (options?.onlyDirectRoutes ?? false).toString(),
     });
+    if (options?.swapMode) {
+      quoteParams.set("swapMode", options.swapMode);
+    }
+    if (options?.maxAccounts) {
+      quoteParams.set("maxAccounts", options.maxAccounts.toString());
+    }
 
-    const quoteRes = await fetch(`${JUPITER_QUOTE_URL}?${quoteParams}`);
+    const headers: Record<string, string> = {};
+    if (this.config.jupiterApiKey) {
+      headers["x-api-key"] = this.config.jupiterApiKey;
+    }
+
+    const quoteRes = await fetch(`${JUPITER_QUOTE_URL}?${quoteParams}`, { headers });
     if (!quoteRes.ok) {
       throw new Error(
         `Jupiter quote failed: ${quoteRes.status} ${await quoteRes.text()}`
@@ -618,7 +713,7 @@ export class MarginFiLiquidator {
     // 2. Get swap instructions
     const swapRes = await fetch(JUPITER_SWAP_IX_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({
         quoteResponse: quoteData,
         userPublicKey: this.wallet.publicKey.toBase58(),
@@ -633,6 +728,7 @@ export class MarginFiLiquidator {
       );
     }
     const swapData = (await swapRes.json()) as JupiterSwapIxResponse;
+    const altAddresses = swapData.addressLookupTableAddresses ?? [];
 
     // 3. Parse into TransactionInstruction[]
     const instructions: TransactionInstruction[] = [];
@@ -655,7 +751,7 @@ export class MarginFiLiquidator {
       );
     }
 
-    return instructions;
+    return { instructions, altAddresses };
   }
 
   // ──────────────────────────────────────────────
@@ -692,6 +788,7 @@ export class MarginFiLiquidator {
     let group: PublicKey;
     let mint: PublicKey;
     let oracleKey: PublicKey = PublicKey.default;
+    let assetTag = 0;
 
     try {
       const decoded: Record<string, unknown> = BANK_CODER.accounts.decode("Bank", data);
@@ -709,6 +806,18 @@ export class MarginFiLiquidator {
               break;
             }
           }
+        }
+        const tag = config.asset_tag ?? config.assetTag;
+        if (typeof tag === "number") {
+          assetTag = tag;
+        } else if (tag && typeof tag === "object") {
+          const tagObj = tag as Record<string, unknown>;
+          if ("default" in tagObj) assetTag = 0;
+          else if ("sol" in tagObj) assetTag = 1;
+          else if ("staked" in tagObj) assetTag = 2;
+          else if ("kamino" in tagObj) assetTag = 3;
+          else if ("drift" in tagObj) assetTag = 4;
+          else if ("solend" in tagObj) assetTag = 5;
         }
       }
     } catch {
@@ -751,6 +860,7 @@ export class MarginFiLiquidator {
       liquidityVault,
       liquidityVaultAuthority,
       insuranceVault,
+      assetTag,
     };
   }
 
@@ -827,21 +937,32 @@ export class MarginFiLiquidator {
     bankKeys: PublicKey[]
   ): Promise<AccountMeta[]> {
     const metas: AccountMeta[] = [];
+    const defaultKey = PublicKey.default.toBase58();
 
     for (const bankKey of bankKeys) {
       const bankStr = bankKey.toBase58();
+      if (bankStr === defaultKey) continue;
+
       let meta = this.addressToBankMeta.get(bankStr);
 
       if (!meta) {
-        // Fetch individual bank if not in cache
         const info = await this.connection.getAccountInfo(bankKey);
-        if (info) {
-          meta = this.parseBankAccount(bankKey, info.data) ?? undefined;
-          if (meta) {
-            this.addressToBankMeta.set(bankStr, meta);
-            this.mintToBankMeta.set(meta.mint.toBase58(), meta);
-          }
+        if (!info || !info.owner.equals(MARGINFI_PROGRAM_ID)) {
+          log.debug(`Skipping observation bank ${bankStr.slice(0, 8)}... (not MarginFi-owned)`);
+          continue;
         }
+        meta = this.parseBankAccount(bankKey, info.data) ?? undefined;
+        if (meta) {
+          this.addressToBankMeta.set(bankStr, meta);
+          this.mintToBankMeta.set(meta.mint.toBase58(), meta);
+        }
+      }
+
+      if (!meta) continue;
+
+      if (!meta.group.equals(this.marginfiGroup)) {
+        log.debug(`Skipping observation bank ${bankStr.slice(0, 8)}... (wrong group)`);
+        continue;
       }
 
       metas.push({
@@ -850,7 +971,7 @@ export class MarginFiLiquidator {
         isWritable: false,
       });
 
-      if (meta && !meta.oracleKey.equals(PublicKey.default)) {
+      if (!meta.oracleKey.equals(PublicKey.default)) {
         metas.push({
           pubkey: meta.oracleKey,
           isSigner: false,

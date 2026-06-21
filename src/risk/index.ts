@@ -13,9 +13,9 @@ interface RiskCheck {
 export class RiskManager {
   private minProfitUsd: BigNumber;
   private maxGasLamports: number;
-  private recentAttempts: Map<string, number> = new Map(); // positionId -> timestamp
-  private cooldownMs = 30_000; // don't retry same position within 30s
-  private maxConcurrentLiquidations = 3;
+  private recentAttempts: Map<string, number> = new Map();
+  private cooldownMs = 10_000;
+  private maxConcurrentLiquidations = 10;
   private activeLiquidations = 0;
 
   constructor(config: BotConfig) {
@@ -89,7 +89,7 @@ export class RiskManager {
 
   private checkPositionAge(opp: LiquidationOpportunity): RiskCheck {
     const age = Date.now() - opp.position.lastUpdated;
-    const maxAge = 10_000; // position data older than 10s is stale
+    const maxAge = 120_000; // allow full scan cycle to complete before expiring
     const passed = age < maxAge;
     return {
       name: "position_age",
@@ -105,6 +105,10 @@ export class RiskManager {
 
   markCompleted(): void {
     this.activeLiquidations = Math.max(0, this.activeLiquidations - 1);
+  }
+
+  clearCooldown(positionId: string): void {
+    this.recentAttempts.delete(positionId);
   }
 
   cleanup(): void {
